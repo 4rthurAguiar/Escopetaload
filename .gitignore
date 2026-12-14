@@ -51,3 +51,6 @@ desktop.ini
 # Extensão e testes
 node_modules/
 .pytest_cache/
+
+# Pacote gerado por scripts/build_release.ps1
+release/

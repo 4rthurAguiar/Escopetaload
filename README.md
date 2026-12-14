@@ -7,6 +7,23 @@
 
 ---
 
+## 📦 Instalação Fácil (Recomendado — Duplo Clique)
+
+Para qualquer PC com Windows 10/11, sem precisar de Git, Node.js ou conhecimento técnico:
+
+1. Baixe o **`EscopetaLoad.zip`** na aba [**Releases**](https://github.com/4rthurAguiar/Escopetaload/releases/latest) e extraia (botão direito → *Extrair Tudo*).
+2. Dê **duplo clique em `Instalar_EscopetaLoad.bat`**. Ele instala o Python e o FFmpeg se faltarem (via `winget`), copia o programa para `%LOCALAPPDATA%\EscopetaLoad\app`, liga o início automático com o Windows e inicia o backend.
+3. Siga o **guia que abre no navegador** para ativar a extensão (3 passos, com botões de copiar).
+
+Depois de instalado, a pasta extraída do `.zip` pode ser apagada. Na pasta `%LOCALAPPDATA%\EscopetaLoad\app` ficam:
+
+- **`Atualizar_EscopetaLoad.bat`**: atualiza o `yt-dlp` e reinicia o backend. Use se os downloads começarem a falhar ou se o ícone mostrar *Offline*.
+- **`Desinstalar_EscopetaLoad.bat`**: para o backend, remove o início automático e (após confirmar) apaga os arquivos.
+
+> **Aviso do Windows SmartScreen:** por ser um arquivo baixado da internet sem assinatura digital paga, o Windows pode mostrar *"O Windows protegeu o computador"* ao abrir o `.bat`. Clique em **Mais informações → Executar assim mesmo**. Os scripts são abertos e podem ser lidos em qualquer editor de texto.
+
+---
+
 ## ⚡ Visão Geral
 
 O **EscopetaLoad** é uma **extensão de navegador (Manifest V3)** para Chrome, Edge e Brave, ligada a um **backend Python local (FastAPI)** que roda no seu próprio Windows, em `127.0.0.1:8765`, usando o motor `yt-dlp` + `ffmpeg`.
@@ -28,7 +45,7 @@ O aplicativo desktop original (CustomTkinter) continua em `meu_video_downloader/
 
 ---
 
-## 🚀 Uso no Windows (passo a passo)
+## 🛠️ Uso a partir do código-fonte (desenvolvimento)
 
 **Pré-requisitos** (uma vez só, todos gratuitos):
 
@@ -107,6 +124,14 @@ Os ícones em `extension/public/icons/` foram gerados de `assets/icon.png`:
 
 ---
 
+## 🗜️ Gerar o pacote `EscopetaLoad.zip`
+
+```powershell
+.\scripts\build_release.ps1     # gera release\EscopetaLoad.zip (instaladores, backend, scripts e extensão compilada)
+```
+
+---
+
 ## 🧪 Testes
 
 ```bash
@@ -130,7 +155,8 @@ python -m unittest discover -s meu_video_downloader -t meu_video_downloader
 ```text
 EscopetaLoad/
 ├── backend/                 # API FastAPI + yt-dlp (app.py, downloader.py, jobs.py, validators.py, tests/)
-├── scripts/                 # setup, start/stop, autostart e update do yt-dlp (PowerShell)
+├── scripts/                 # setup, start/stop, autostart, update do yt-dlp, instalador e build_release (PowerShell)
+├── installer/               # .bat de duplo clique e guia_extensao.html que vão no EscopetaLoad.zip
 ├── extension/               # Extensão MV3 em TypeScript + Vite (manifest.json, src/, public/icons/)
 ├── assets/                  # Ícones originais
 └── meu_video_downloader/    # App desktop legado (CustomTkinter)

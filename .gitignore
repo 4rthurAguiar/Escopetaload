@@ -47,3 +47,7 @@ desktop.ini
 
 # Logs
 *.log
+
+# Extensão e testes
+node_modules/
+.pytest_cache/

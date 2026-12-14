@@ -9,92 +9,119 @@
 
 ## ⚡ Visão Geral
 
-O **EscopetaLoad** é um aplicativo desktop moderno para Windows construído com **CustomTkinter** e alimentado pelo motor **yt-dlp**. Ele oferece uma experiência de download rápida, segura e elegante para baixar vídeos e extrair áudios em MP3 sem travar a interface gráfica.
+O **EscopetaLoad** é uma **extensão de navegador (Manifest V3)** para Chrome, Edge e Brave, ligada a um **backend Python local (FastAPI)** que roda no seu próprio Windows, em `127.0.0.1:8765`, usando o motor `yt-dlp` + `ffmpeg`.
+
+- **100% local e gratuito:** nada de servidor, nuvem ou conta. O backend só aceita conexões da própria máquina.
+- **Sem `.exe`:** sem alertas do Windows Defender / SmartScreen. O backend roda com o Python da `.venv`, em segundo plano e sem janela.
+- A extensão captura a URL da aba ativa (YouTube/Instagram), mostra o progresso em tempo real e entrega o arquivo pelo gerenciador de downloads do navegador.
+- Cookies só são usados se você ativar **Usar cookies da sessão**. Eles vão da extensão ao backend em formato Netscape, num arquivo temporário apagado logo após o download.
+
+O aplicativo desktop original (CustomTkinter) continua em `meu_video_downloader/` como legado.
 
 ---
 
 ## ✨ Funcionalidades
 
-- **YouTube & Instagram:**
-  - YouTube: vídeos padrão, Shorts, transmissões ao vivo gravadas e links encurtados (`youtu.be`).
-  - Instagram: Reels, Posts de vídeo e IGTV.
-- **Opções de Qualidade e Formato:**
-  - *Melhor Qualidade* (resolução máxima disponível com áudio mixado).
-  - *720p* (ideal para downloads rápidos e economia de espaço).
-  - *Apenas Áudio (MP3)* (extrai áudio em alta fidelidade a 192 kbps).
-- **Suporte Inteligente a FFmpeg:**
-  - Localização automática do `ffmpeg.exe` (no pacote compilado, no PATH do sistema, em pastas locais ou no WinGet).
-- **Detecção Automática de Cookies:**
-  - Identifica navegadores instalados no sistema (Brave, Edge, Chrome, Firefox, Opera) para mitigar bloqueios anti-bot do YouTube.
-- **Controle de Destino:**
-  - Escolha personalizada da pasta onde os arquivos serão salvos (iniciando por padrão na pasta oficial `Downloads` do usuário).
-  - Botão integrado para abrir a pasta diretamente no Windows Explorer.
-- **Identidade Visual no Windows:**
-  - Ícone personalizado na barra de título e na barra de tarefas do Windows via `AppUserModelID`.
+- **YouTube:** vídeos, Shorts, lives gravadas, embeds e links `youtu.be`. **Instagram:** Reels, Posts de vídeo e IGTV.
+- **Qualidades:** *Melhor Qualidade*, *720p* e *Apenas Áudio (MP3)* (192 kbps). A última escolha é lembrada.
+- **Download em segundo plano:** continua mesmo com o popup fechado. O ícone mostra o progresso (`%`, `✓`, `!`) e uma notificação avisa ao concluir.
 
 ---
 
-## 🚀 Como Rodar a partir do Código-Fonte
+## 🚀 Uso no Windows (passo a passo)
 
-### Pré-requisitos
-- Python 3.10 ou superior instalado.
-- FFmpeg (opcional para rodar via script; recomendado para conversão em MP3).
+**Pré-requisitos** (uma vez só, todos gratuitos):
 
-### Instalação
-```bash
-# 1. Clone o repositório
-git clone https://github.com/SEU_USUARIO/EscopetaLoad.git
-cd EscopetaLoad
-
-# 2. Crie e ative um ambiente virtual (opcional, mas recomendado)
-python -m venv venv
-venv\Scripts\activate
-
-# 3. Instale as dependências
-pip install -r requirements.txt
+```powershell
+winget install Python.Python.3.12
+winget install OpenJS.NodeJS.LTS
+winget install Gyan.FFmpeg
 ```
 
-### Execução
-```bash
-python main.py
+Depois de instalar, abra um **novo** PowerShell na pasta do EscopetaLoad. Se o Windows bloquear scripts `.ps1`, libere-os para o seu usuário (uma vez só):
+
+```powershell
+Set-ExecutionPolicy -Scope CurrentUser RemoteSigned
+```
+
+### Passo 1: instalar
+
+```powershell
+.\scripts\setup.ps1
+```
+
+Cria a `.venv` com as dependências do backend, avisa se faltar o `ffmpeg` e gera a extensão em `extension\dist`.
+
+### Passo 2: iniciar o backend
+
+```powershell
+.\scripts\start_backend.ps1
+```
+
+Ele roda em segundo plano, sem janela, em `http://127.0.0.1:8765`. O log fica em `%LOCALAPPDATA%\EscopetaLoad\backend.log`.
+
+Para o backend iniciar sozinho ao entrar no Windows:
+
+```powershell
+.\scripts\autostart.ps1 -Install     # desativar: .\scripts\autostart.ps1 -Uninstall
+```
+
+### Passo 3: carregar a extensão
+
+1. Abra `chrome://extensions` (ou `edge://extensions` / `brave://extensions`).
+2. Ative o **Modo do desenvolvedor**.
+3. Clique em **Carregar sem compactação** e selecione a pasta `extension\dist`.
+4. Abra um vídeo do YouTube ou Instagram e clique no ícone do EscopetaLoad.
+
+Se o popup mostrar **Offline**, rode `.\scripts\start_backend.ps1`.
+
+### Parar e atualizar
+
+```powershell
+.\scripts\stop_backend.ps1     # encerra o backend
+.\scripts\update_ytdlp.ps1     # atualiza o yt-dlp (e reinicia o backend se estiver rodando)
+```
+
+Se downloads do YouTube começarem a falhar, atualize o `yt-dlp` primeiro: o YouTube muda com frequência.
+
+---
+
+## 🔌 API do backend
+
+| Método | Rota | Descrição |
+|---|---|---|
+| `GET` | `/api/health` | `{ status, ffmpeg, yt_dlp_version }` |
+| `POST` | `/api/downloads` | `{ url, quality: "best" \| "720p" \| "audio", cookies_netscape? }` → `202 { job_id }` |
+| `GET` | `/api/downloads/{id}/events` | SSE com `{ status, percent, message, title?, filename?, error? }` até `completed`/`error` |
+| `GET` | `/api/downloads/{id}/file` | Entrega o arquivo e apaga os temporários do job |
+| `DELETE` | `/api/downloads/{id}` | Cancela o job e limpa os temporários |
+
+O backend escuta só em `127.0.0.1` e aceita CORS apenas de extensões e de `localhost`/`127.0.0.1`. Jobs com mais de 15 minutos têm os arquivos removidos automaticamente. O `ffmpeg` é procurado no PATH ou em `FFMPEG_PATH`.
+
+Os ícones em `extension/public/icons/` foram gerados de `assets/icon.png`:
+
+```powershell
+.venv\Scripts\python -m pip install pillow
+.venv\Scripts\python -c "from PIL import Image; im=Image.open('assets/icon.png'); [im.resize((s,s), Image.LANCZOS).save(f'extension/public/icons/icon-{s}.png') for s in (16,48,128)]"
 ```
 
 ---
 
-## 🧪 Como Rodar os Testes
-
-O projeto possui suíte de testes unitários para validação de URLs e opções do downloader:
+## 🧪 Testes
 
 ```bash
+# Backend
+.venv\Scripts\python -m pip install pytest httpx
+cd backend
+..\.venv\Scripts\python -m pytest
+
+# Extensão
+cd extension
+npm test
+
+# Legado (app desktop)
 python -m unittest discover -s meu_video_downloader -t meu_video_downloader
 ```
-
----
-
-## 📦 Como Compilar o Executável (.exe)
-
-Para gerar um binário portátil independente que funcione em qualquer computador Windows (sem necessitar de Python instalado):
-
-```bash
-# Instale o PyInstaller
-pip install pyinstaller
-
-# Gere o executável
-pyinstaller --noconsole --onefile `
-  --name "EscopetaLoad" `
-  --icon "assets/icon.ico" `
-  --add-data "assets;assets" `
-  --collect-all customtkinter `
-  --collect-all yt_dlp `
-  --paths . `
-  --paths meu_video_downloader `
-  main.py
-```
-
-> **Dica:** Para embutir o `ffmpeg.exe` e `ffprobe.exe` diretamente no `.exe` (tornando a conversão MP3 100% autônoma), adicione:
-> `--add-binary "caminho\para\ffmpeg.exe;." --add-binary "caminho\para\ffprobe.exe;."`
-
-O arquivo compilado final estará disponível na pasta `dist/EscopetaLoad.exe`.
 
 ---
 
@@ -102,21 +129,11 @@ O arquivo compilado final estará disponível na pasta `dist/EscopetaLoad.exe`.
 
 ```text
 EscopetaLoad/
-├── assets/                  # Ícones (.ico, .png)
-├── main.py                  # Ponto de entrada raiz
-├── requirements.txt         # Dependências do projeto
-├── README.md                # Documentação
-├── .gitignore               # Filtros do Git
-└── meu_video_downloader/    # Pacote principal
-    ├── main.py              # Ponto de entrada interno
-    ├── requirements.txt     # Dependências internas
-    ├── assets/              # Cópia dos assets para distribuição
-    ├── downloads/           # Pasta padrão local (.gitkeep)
-    ├── src/
-    │   ├── core/            # Engine de download (yt-dlp e cookies)
-    │   ├── ui/              # Interface gráfica (CustomTkinter)
-    │   └── utils/           # Validadores de URL (YouTube/Instagram)
-    └── tests/               # Testes unitários automatizados
+├── backend/                 # API FastAPI + yt-dlp (app.py, downloader.py, jobs.py, validators.py, tests/)
+├── scripts/                 # setup, start/stop, autostart e update do yt-dlp (PowerShell)
+├── extension/               # Extensão MV3 em TypeScript + Vite (manifest.json, src/, public/icons/)
+├── assets/                  # Ícones originais
+└── meu_video_downloader/    # App desktop legado (CustomTkinter)
 ```
 
 ---

@@ -1,0 +1,129 @@
+"""
+Testes da API: health, validação, fluxo job + SSE + arquivo + limpeza, cancelamento e TTL.
+"""
+
+import json
+import os
+import threading
+import unittest
+from unittest.mock import patch
+
+from fastapi.testclient import TestClient
+
+import app as app_module
+import jobs
+
+VALID_URL = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+
+
+def fake_download(self, url, quality="best", cookies_netscape=None):
+    """Substitui o yt-dlp: reporta progresso e grava um arquivo no diretório do job."""
+    self.progress_callback(50.0, "Baixando [MP4]: 50.0%")
+    path = os.path.join(self.output_dir, "Teste [dQw4w9WgXcQ].mp4")
+    with open(path, "wb") as f:
+        f.write(b"video-bytes")
+    return {"path": path, "title": "Teste", "filename": os.path.basename(path)}
+
+
+def read_events(client, job_id):
+    with client.stream("GET", f"/api/downloads/{job_id}/events") as resp:
+        assert resp.headers["content-type"].startswith("text/event-stream")
+        return [json.loads(line[len("data: "):]) for line in resp.iter_lines() if line.startswith("data: ")]
+
+
+@patch.object(app_module, "POLL_SECONDS", 0.01)
+class TestApi(unittest.TestCase):
+
+    def setUp(self):
+        self.client = TestClient(app_module.app)
+
+    def tearDown(self):
+        for job_id in list(jobs.jobs):
+            jobs.discard(job_id)
+
+    def test_health(self):
+        body = self.client.get("/api/health").json()
+        self.assertEqual(body["status"], "ok")
+        self.assertIsInstance(body["ffmpeg"], bool)
+        self.assertTrue(body["yt_dlp_version"])
+
+    def test_rejects_invalid_url_and_quality(self):
+        self.assertEqual(self.client.post("/api/downloads", json={"url": "https://google.com"}).status_code, 400)
+        self.assertEqual(self.client.post("/api/downloads", json={"url": VALID_URL, "quality": "4k"}).status_code, 422)
+
+    @patch.object(jobs.VideoDownloader, "download", fake_download)
+    def test_full_flow_job_sse_file_cleanup(self):
+        resp = self.client.post("/api/downloads", json={"url": VALID_URL, "quality": "720p"})
+        self.assertEqual(resp.status_code, 202)
+        job_id = resp.json()["job_id"]
+        job_dir = jobs.jobs[job_id].dir
+
+        events = read_events(self.client, job_id)
+        self.assertEqual(events[-1]["status"], "completed")
+        self.assertEqual(events[-1]["filename"], "Teste [dQw4w9WgXcQ].mp4")
+        self.assertEqual(events[-1]["percent"], 100.0)
+
+        file_resp = self.client.get(f"/api/downloads/{job_id}/file")
+        self.assertEqual(file_resp.status_code, 200)
+        self.assertEqual(file_resp.content, b"video-bytes")
+        self.assertIn("attachment", file_resp.headers["content-disposition"])
+
+        self.assertFalse(os.path.exists(job_dir))
+        self.assertEqual(self.client.get(f"/api/downloads/{job_id}/file").status_code, 404)
+
+    @patch.object(jobs.VideoDownloader, "download", side_effect=Exception("\x1b[0;31mERROR:\x1b[0m Video unavailable"))
+    def test_error_event_is_clean(self, _):
+        job_id = self.client.post("/api/downloads", json={"url": VALID_URL}).json()["job_id"]
+        last = read_events(self.client, job_id)[-1]
+        self.assertEqual(last["status"], "error")
+        self.assertEqual(last["error"], "ERROR: Video unavailable")
+        self.assertEqual(self.client.get(f"/api/downloads/{job_id}/file").status_code, 409)
+
+    def test_delete_cancels_running_job_and_cleans_dir(self):
+        started, release = threading.Event(), threading.Event()
+
+        def slow_download(self, url, quality="best", cookies_netscape=None):
+            started.set()
+            release.wait(5)
+            self.progress_callback(10.0, "Baixando")  # dispara Cancelled
+            return {}
+
+        with patch.object(jobs.VideoDownloader, "download", slow_download):
+            job_id = self.client.post("/api/downloads", json={"url": VALID_URL}).json()["job_id"]
+            job = jobs.jobs[job_id]
+            started.wait(5)
+            self.assertEqual(self.client.delete(f"/api/downloads/{job_id}").status_code, 204)
+            release.set()
+            for _ in range(100):
+                if job.status == "error" and not os.path.exists(job.dir):
+                    break
+                threading.Event().wait(0.02)
+
+        self.assertEqual(job.error, "Download cancelado.")
+        self.assertFalse(os.path.exists(job.dir))
+        self.assertEqual(self.client.delete(f"/api/downloads/{job_id}").status_code, 404)
+
+    @patch.object(jobs.VideoDownloader, "download", fake_download)
+    def test_ttl_purges_old_jobs(self):
+        job_id = self.client.post("/api/downloads", json={"url": VALID_URL}).json()["job_id"]
+        job = jobs.jobs[job_id]
+        read_events(self.client, job_id)
+
+        jobs.purge_expired(now=job.created + jobs.TTL_SECONDS - 1)
+        self.assertIn(job_id, jobs.jobs)
+        jobs.purge_expired(now=job.created + jobs.TTL_SECONDS + 1)
+        self.assertNotIn(job_id, jobs.jobs)
+        self.assertFalse(os.path.exists(job.dir))
+
+    def test_cors_allows_extensions_only(self):
+        def preflight(origin):
+            return self.client.options("/api/downloads", headers={
+                "Origin": origin, "Access-Control-Request-Method": "POST"})
+
+        self.assertEqual(preflight("chrome-extension://abcdefghijklmnop").status_code, 200)
+        self.assertEqual(preflight("http://localhost:5173").status_code, 200)
+        self.assertEqual(preflight("https://evil.example").status_code, 400)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="pt-BR">
+  <head>
+    <meta charset="UTF-8" />
+    <title>EscopetaLoad</title>
+    <link rel="stylesheet" href="./popup.css" />
+  </head>
+  <body>
+    <header>
+      <img src="/icons/icon-48.png" alt="" width="32" height="32" />
+      <h1>EscopetaLoad</h1>
+      <span id="backend-status" class="pill">Verificando...</span>
+      <button id="settings-toggle" class="icon-btn" aria-label="Configurações" aria-expanded="false" aria-controls="settings">⚙</button>
+    </header>
+
+    <form id="settings" hidden>
+      <label for="backend-url">URL do Backend local</label>
+      <input id="backend-url" type="url" placeholder="http://127.0.0.1:8765" />
+      <button type="submit" class="secondary">Salvar</button>
+    </form>
+
+    <div id="offline" class="warning" hidden>
+      Backend offline. Na pasta do EscopetaLoad, rode no PowerShell:
+      <code>.\scripts\start_backend.ps1</code>
+    </div>
+
+    <main>
+      <label for="url">URL do Vídeo <span id="platform" class="badge" hidden></span></label>
+      <input id="url" type="text" placeholder="Cole o link do YouTube ou Instagram" />
+
+      <label for="quality">Qualidade / Formato</label>
+      <select id="quality">
+        <option value="best">Melhor Qualidade</option>
+        <option value="720p">720p</option>
+        <option value="audio">Apenas Áudio (MP3)</option>
+      </select>
+
+      <label class="check"><input id="use-cookies" type="checkbox" /> Usar cookies da sessão</label>
+
+      <button id="download" class="primary">Baixar</button>
+
+      <div class="progress" role="progressbar" aria-label="Progresso do download" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+        <div id="bar"></div>
+      </div>
+      <p id="status" aria-live="polite">Aguardando link para download...</p>
+    </main>
+
+    <script type="module" src="./popup.ts"></script>
+  </body>
+</html>

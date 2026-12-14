@@ -1,0 +1,78 @@
+/**
+ * Service worker: cria o job no backend, acompanha o SSE, atualiza badge e dispara o download.
+ * Roda aqui (e não no popup) para o download continuar se o popup for fechado.
+ */
+
+import { getCookiesNetscape } from './cookies';
+import { readSse } from './sse';
+import { getBackendUrl, type JobEvent, type JobState, type StartMessage } from './types';
+
+chrome.runtime.onMessage.addListener((msg: StartMessage) => {
+  if (msg?.type === 'start') void run(msg);
+});
+
+async function setState(state: JobState): Promise<void> {
+  // Cada chamada de API da extensão também reinicia o timer de inatividade do service worker
+  await chrome.storage.session.set({ job: state });
+  const [text, color] =
+    state.status === 'completed' ? ['✓', '#16a34a']
+    : state.status === 'error' ? ['!', '#dc2626']
+    : [`${Math.round(state.percent)}%`, '#f97316'];
+  await chrome.action.setBadgeText({ text });
+  await chrome.action.setBadgeBackgroundColor({ color });
+}
+
+function notify(title: string, message: string): void {
+  chrome.notifications.create({ type: 'basic', iconUrl: 'icons/icon-128.png', title, message: message || ' ' });
+}
+
+async function errorDetail(res: Response): Promise<string> {
+  try {
+    const { detail } = await res.json();
+    if (typeof detail === 'string') return detail;
+  } catch {
+    // corpo não-JSON
+  }
+  return `HTTP ${res.status}`;
+}
+
+async function run({ url, quality, useCookies }: StartMessage): Promise<void> {
+  const base = await getBackendUrl();
+  let jobId: string | undefined;
+
+  try {
+    await setState({ status: 'queued', percent: 0, message: 'Enviando para o backend...' });
+    const cookies_netscape = useCookies ? await getCookiesNetscape(url) : undefined;
+
+    const created = await fetch(`${base}/api/downloads`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url, quality, cookies_netscape }),
+    });
+    if (!created.ok) throw new Error(await errorDetail(created));
+    jobId = (await created.json()).job_id as string;
+
+    const stream = await fetch(`${base}/api/downloads/${jobId}/events`);
+    if (!stream.ok || !stream.body) throw new Error(await errorDetail(stream));
+
+    let last: JobEvent | undefined;
+    for await (const event of readSse(stream.body)) {
+      last = event;
+      await setState({ ...event, jobId });
+    }
+
+    if (last?.status === 'completed') {
+      await chrome.downloads.download({ url: `${base}/api/downloads/${jobId}/file` });
+      notify('Download concluído', last.title ?? last.filename ?? '');
+    } else if (last?.status === 'error') {
+      notify('Erro no download', last.error ?? last.message);
+    } else {
+      throw new Error('Conexão com o backend interrompida.');
+    }
+  } catch (err) {
+    const message = (err as Error).message;
+    const error = /failed to fetch|network/i.test(message) ? 'Backend offline ou inacessível.' : message;
+    await setState({ status: 'error', percent: 0, message: 'Erro no download', error, jobId });
+    notify('Erro no download', error);
+  }
+}

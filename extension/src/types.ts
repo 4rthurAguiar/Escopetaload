@@ -1,0 +1,38 @@
+/** Contratos compartilhados entre popup, service worker e backend. */
+
+export type Quality = 'best' | '720p' | 'audio';
+
+export type JobStatus = 'queued' | 'downloading' | 'processing' | 'completed' | 'error';
+
+/** Evento SSE emitido por GET /api/downloads/{id}/events. */
+export interface JobEvent {
+  status: JobStatus;
+  percent: number;
+  message: string;
+  title?: string;
+  filename?: string;
+  error?: string;
+}
+
+/** Estado do job ativo guardado em chrome.storage.session (chave "job"). */
+export interface JobState extends JobEvent {
+  jobId?: string;
+}
+
+export interface StartMessage {
+  type: 'start';
+  url: string;
+  quality: Quality;
+  useCookies: boolean;
+}
+
+export const TERMINAL: JobStatus[] = ['completed', 'error'];
+
+export const DEFAULT_BACKEND_URL = 'http://127.0.0.1:8765';
+
+export const COOKIE_ORIGINS = ['*://*.youtube.com/*', '*://*.instagram.com/*'];
+
+export async function getBackendUrl(): Promise<string> {
+  const { backendUrl } = (await chrome.storage.local.get('backendUrl')) as { backendUrl?: string };
+  return backendUrl || DEFAULT_BACKEND_URL;
+}

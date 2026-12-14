@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>EscopetaLoad: ativar a extensão</title>
+<style>
+  :root { --bg: #0f1115; --surface: #181b22; --border: #2a2f3a; --text: #e8eaed; --muted: #a3a9b3; --accent: #f97316; --accent-2: #0ea5e9; --ok: #16a34a; color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 19px/1.6 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  main { max-width: 820px; margin: 0 auto; padding: 40px 24px 64px; }
+  header { display: flex; align-items: center; gap: 16px; margin-bottom: 8px; }
+  header img { width: 56px; height: 56px; }
+  h1 { margin: 0; font-size: 34px; }
+  .lead { color: var(--muted); font-size: 20px; margin: 4px 0 32px; }
+  .step { background: var(--surface); border: 1px solid var(--border); border-radius: 16px; padding: 24px 28px; margin-bottom: 20px; }
+  .step h2 { margin: 0 0 12px; font-size: 24px; display: flex; align-items: center; gap: 14px; }
+  .num { flex: none; width: 40px; height: 40px; border-radius: 50%; background: var(--accent); color: #fff; display: grid; place-items: center; font-size: 22px; }
+  p { margin: 10px 0; }
+  .copy-row { display: flex; gap: 10px; align-items: stretch; margin: 12px 0; flex-wrap: wrap; }
+  code { flex: 1; min-width: 0; padding: 12px 14px; background: var(--bg); border: 1px solid var(--border); border-radius: 10px; font: 18px/1.4 Consolas, monospace; overflow-wrap: anywhere; user-select: all; }
+  button { font: inherit; font-weight: 700; border: 0; border-radius: 10px; padding: 10px 22px; background: var(--accent-2); color: #fff; cursor: pointer; }
+  button:hover { filter: brightness(1.1); }
+  button:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
+  button.done { background: var(--ok); }
+  .small { font-size: 16px; color: var(--muted); }
+  .small .copy-row { margin: 6px 0; }
+  .small code { font-size: 15px; padding: 8px 10px; }
+  .small button { font-size: 15px; padding: 6px 14px; }
+  b { color: #fff; }
+  .tip { border-left: 4px solid var(--accent); padding-left: 14px; }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <img alt="" src="data:image/png;base64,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">
+    <h1>Falta só ativar a extensão</h1>
+  </header>
+  <p class="lead">O EscopetaLoad já está instalado e rodando no seu computador. Siga estes 3 passos no seu navegador (Chrome, Edge ou Brave).</p>
+
+  <section class="step">
+    <h2><span class="num">1</span> Abra a página de extensões</h2>
+    <p>Copie o endereço abaixo, cole na <b>barra de endereços</b> do navegador e aperte <b>Enter</b>.</p>
+    <div class="copy-row"><code>chrome://extensions</code><button type="button" data-copy="chrome://extensions">Copiar</button></div>
+    <div class="small">
+      <p>Usa outro navegador? Use o endereço dele:</p>
+      <div class="copy-row"><code>edge://extensions</code><button type="button" data-copy="edge://extensions">Copiar (Edge)</button></div>
+      <div class="copy-row"><code>brave://extensions</code><button type="button" data-copy="brave://extensions">Copiar (Brave)</button></div>
+    </div>
+  </section>
+
+  <section class="step">
+    <h2><span class="num">2</span> Ligue o "Modo do desenvolvedor"</h2>
+    <p>Na página de extensões, ative a chave <b>Modo do desenvolvedor</b>.</p>
+    <p class="small">Chrome e Brave: no canto superior direito. Edge: no menu do lado esquerdo.</p>
+  </section>
+
+  <section class="step">
+    <h2><span class="num">3</span> Carregue a pasta da extensão</h2>
+    <p>Clique no botão <b>Carregar sem compactação</b> (no Edge: <b>Carregar descompactada</b>). Vai abrir uma janela para escolher uma pasta.</p>
+    <p>Copie o caminho abaixo, cole no campo de endereço <b>no topo dessa janela</b>, aperte <b>Enter</b> e clique em <b>Selecionar pasta</b>.</p>
+    <div class="copy-row"><code id="ext-path">{{PASTA_EXTENSAO}}</code><button type="button" data-copy-from="ext-path">Copiar</button></div>
+    <p class="small">Essa pasta também foi aberta no Explorador de Arquivos.</p>
+  </section>
+
+  <section class="step">
+    <h2><span class="num">✓</span> Pronto!</h2>
+    <p>Clique no ícone de <b>quebra-cabeça</b> da barra do navegador e <b>fixe o EscopetaLoad</b>. Depois abra um vídeo do YouTube ou Instagram e clique no ícone para baixar.</p>
+    <p class="tip small">O EscopetaLoad inicia sozinho quando você liga o computador. Se o ícone mostrar <b>Offline</b>, dê duplo clique em <b>Atualizar_EscopetaLoad.bat</b> na pasta <b>%LOCALAPPDATA%\EscopetaLoad\app</b>: ele atualiza e reinicia tudo.</p>
+  </section>
+</main>
+<script>
+  async function copy(text, button) {
+    try {
+      await navigator.clipboard.writeText(text);
+    } catch {
+      // Fallback para navegadores que bloqueiam a área de transferência em file://
+      const area = document.createElement('textarea');
+      area.value = text;
+      document.body.append(area);
+      area.select();
+      document.execCommand('copy');
+      area.remove();
+    }
+    const label = button.textContent;
+    button.textContent = 'Copiado!';
+    button.classList.add('done');
+    setTimeout(() => { button.textContent = label; button.classList.remove('done'); }, 1600);
+  }
+  document.querySelectorAll('button').forEach((button) => button.addEventListener('click', () => {
+    const text = button.dataset.copy ?? document.getElementById(button.dataset.copyFrom).textContent;
+    copy(text, button);
+  }));
+</script>
+</body>
+</html>

@@ -6,7 +6,7 @@ import os
 import unittest
 from unittest.mock import MagicMock, patch
 
-from downloader import VideoDownloader
+from downloader import VideoDownloader, parse_ffmpeg_progress
 
 
 def fake_ydl(mock_ydl_class, info=None, error=None, seen=None):
@@ -63,6 +63,113 @@ class TestVideoDownloader(unittest.TestCase):
         self.assertNotIn("merge_output_format", dl._get_options("best"))
         self.assertNotIn("postprocessors", dl._get_options("audio"))
 
+    @patch("downloader.get_ffmpeg_path", return_value="/usr/bin/ffmpeg")
+    def test_clip_options(self, _):
+        dl = VideoDownloader(output_dir="out")
+        full = dl._get_options("best")
+        self.assertNotIn("download_ranges", full)
+        self.assertNotIn("force_keyframes_at_cuts", full)
+        self.assertNotIn("external_downloader_args", full)
+        self.assertNotIn("external_downloader_args", dl._get_options("best", None, None, None, "p.txt"))
+        self.assertEqual(dl._get_options("best", None, 5, 12)["external_downloader_args"],
+                         {"ffmpeg_o": ["-copypriorss:a", "0"]})
+        self.assertEqual(full["outtmpl"], os.path.join("out", "%(title).120s [%(id)s].%(ext)s"))
+
+        # (start, end), sufixo, ranges do yt-dlp, duração alvo para um vídeo de 4000s
+        cases = [
+            ((75, 150), "01m15s-02m30s", [{"start_time": 75, "end_time": 150}], 75),
+            ((75, None), "01m15s-fim", [{"start_time": 75, "end_time": float("inf")}], 3925),
+            ((None, 150), "00m00s-02m30s", [{"start_time": 0.0, "end_time": 150}], 150),
+            ((5.5, 3725), "00m05s-1h02m05s", [{"start_time": 5.5, "end_time": 3725}], 3719.5),
+            ((3990, 5000), "1h06m30s-1h23m20s", [{"start_time": 3990, "end_time": 5000}], 10),
+        ]
+        for (start, end), suffix, ranges, target in cases:
+            opts = dl._get_options("audio", None, start, end, "p.txt")
+            # Sem re-encode: -c copy preserva a qualidade original
+            self.assertNotIn("force_keyframes_at_cuts", opts)
+            self.assertEqual(opts["external_downloader_args"],
+                             {"ffmpeg_o": ["-copypriorss:a", "0", "-progress", "p.txt", "-stats_period", "0.5"]})
+            self.assertEqual(opts["outtmpl"], os.path.join("out", f"%(title).120s [%(id)s] {suffix}.%(ext)s"))
+            self.assertEqual(list(opts["download_ranges"]({"id": "x", "duration": 4000}, None)), ranges)
+            self.assertEqual(dl.target_duration, target)
+            self.assertEqual(opts["format"], "bestaudio/best")
+
+        # Sem duração conhecida e sem fim: percentual indisponível
+        list(dl._get_options("best", None, 10, None)["download_ranges"]({"id": "x"}, None))
+        self.assertEqual(dl.target_duration, 0.0)
+
+    def test_parse_ffmpeg_progress(self):
+        block = "out_time_us=N/A\nspeed=N/A\nprogress=continue\n"
+        self.assertEqual(parse_ffmpeg_progress(block, 30), (None, ""))
+        text = block + "out_time_us=-9223372036854775807\nout_time_us=15000000\nspeed=2.5x\nprogress=continue\n"
+        self.assertEqual(parse_ffmpeg_progress(text, 30), (50.0, "2.5x"))
+        # Último valor válido vence; N/A posterior não apaga o anterior
+        self.assertEqual(parse_ffmpeg_progress(text + "out_time_us=N/A\nspeed=N/A\n", 30), (50.0, "2.5x"))
+        # -c copy pode passar da duração alvo (keyframe): trava em 99 até o hook "finished" mandar 100
+        self.assertEqual(parse_ffmpeg_progress("out_time_us=45000000\n", 30), (99.0, ""))
+        self.assertEqual(parse_ffmpeg_progress("out_time_us=1000000\n", 0), (None, ""))
+        self.assertEqual(parse_ffmpeg_progress("", 30), (None, ""))
+
+    @patch("yt_dlp.YoutubeDL")
+    def test_clip_progress_watcher_reports_and_cleans_up(self, mock_ydl_class):
+        import tempfile
+        import time
+        out = tempfile.mkdtemp()
+        final = os.path.join(out, "x [abc] 00m05s-00m12s.mp4")
+        with open(final, "wb") as f:
+            f.write(b"x")
+        calls, seen = [], {}
+
+        def build(opts):
+            instance = MagicMock()
+            instance.__enter__.return_value = instance
+
+            def extract_info(url, download):
+                args = opts["external_downloader_args"]["ffmpeg_o"]
+                progress_file = args[args.index("-progress") + 1]
+                seen["progress_file"] = progress_file
+                self.assertNotEqual(os.path.dirname(progress_file), out)
+                list(opts["download_ranges"]({"id": "x", "duration": 19}, None))  # 5..12 -> 7s
+                for us in ("N/A", "3500000", "1000000", "7000000"):  # 50%, regressão ignorada, 99%
+                    with open(progress_file, "a", encoding="utf-8") as f:
+                        f.write(f"out_time_us={us}\nspeed=3x\nprogress=continue\n")
+                    time.sleep(0.45)
+                return {"title": "x", "requested_downloads": [{"filepath": final}]}
+
+            instance.extract_info.side_effect = extract_info
+            return instance
+
+        mock_ydl_class.side_effect = build
+        VideoDownloader(out, lambda p, t: calls.append((p, t))).download("https://youtu.be/x", "best", None, 5, 12)
+
+        self.assertEqual(calls[0], (0.0, "Obtendo informações do trecho..."))
+        self.assertEqual(calls[1:], [(50.0, "Baixando trecho: 50.0% (3x)"), (99.0, "Baixando trecho: 99.0% (3x)")])
+        self.assertFalse(os.path.exists(seen["progress_file"]))
+
+    @patch("yt_dlp.YoutubeDL")
+    def test_progress_file_removed_when_clip_fails(self, mock_ydl_class):
+        seen = {}
+        fake_ydl(mock_ydl_class, error=Exception("ffmpeg exited with code 1"), seen=seen)
+        with self.assertRaises(Exception):
+            VideoDownloader("out", lambda p, t: None).download("https://youtu.be/x", "best", None, 5, 12)
+        args = seen["opts"]["external_downloader_args"]["ffmpeg_o"]
+        self.assertFalse(os.path.exists(args[args.index("-progress") + 1]))
+
+    def test_clip_start_beyond_duration_raises(self):
+        opts = VideoDownloader(output_dir="out")._get_options("best", None, 30, None)
+        with self.assertRaisesRegex(ValueError, "passa da duração do vídeo"):
+            list(opts["download_ranges"]({"id": "x", "duration": 19}, None))
+
+    @patch("yt_dlp.YoutubeDL")
+    def test_clip_empty_file_raises(self, mock_ydl_class):
+        import tempfile
+        out = tempfile.mkdtemp()
+        empty = os.path.join(out, "x [abc] 00m05s-00m12s.mp4")
+        open(empty, "wb").close()
+        fake_ydl(mock_ydl_class, info={"title": "x", "requested_downloads": [{"filepath": empty}]})
+        with self.assertRaisesRegex(RuntimeError, "trecho recortado"):
+            VideoDownloader(out).download("https://youtu.be/dQw4w9WgXcQ", "best", None, 5, 12)
+
     def test_ffmpeg_path_env(self):
         from downloader import get_ffmpeg_path
         with patch.dict(os.environ, {"FFMPEG_PATH": __file__}):
@@ -113,6 +220,14 @@ class TestVideoDownloader(unittest.TestCase):
             (25.0, "Baixando [MP4]: 25.0% (1MiB/s)"),
             (100.0, "Download [M4A] finalizado! Processando..."),
         ])
+
+    def test_progress_hook_clip_without_total(self):
+        calls = []
+        dl = VideoDownloader("out", lambda p, t: calls.append((p, t)))
+        dl.clip = True
+        dl._progress_hook({"status": "downloading", "downloaded_bytes": 2048, "_percent_str": "  N/A%",
+                           "_speed_str": "1MiB/s", "info_dict": {"ext": "mp4"}})
+        self.assertEqual(calls, [(0.0, "Baixando trecho [MP4]... 2.00KiB (1MiB/s)")])
 
 
 if __name__ == "__main__":

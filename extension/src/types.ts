@@ -24,6 +24,9 @@ export interface StartMessage {
   url: string;
   quality: Quality;
   useCookies: boolean;
+  /** Trecho em segundos; ambos ausentes = download completo. */
+  startTime?: number;
+  endTime?: number;
 }
 
 export const TERMINAL: JobStatus[] = ['completed', 'error'];

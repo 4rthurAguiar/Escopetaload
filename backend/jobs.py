@@ -48,14 +48,28 @@ class Job:
 jobs: Dict[str, Job] = {}
 
 
-def create(url: str, quality: str, cookies_netscape: Optional[str] = None) -> Job:
+def create(
+    url: str,
+    quality: str,
+    cookies_netscape: Optional[str] = None,
+    start_time: Optional[float] = None,
+    end_time: Optional[float] = None,
+) -> Job:
     job = Job(id=uuid.uuid4().hex, dir=tempfile.mkdtemp(prefix="escopetaload-"))
     jobs[job.id] = job
-    threading.Thread(target=_run, args=(job, url, quality, cookies_netscape), daemon=True).start()
+    args = (job, url, quality, cookies_netscape, start_time, end_time)
+    threading.Thread(target=_run, args=args, daemon=True).start()
     return job
 
 
-def _run(job: Job, url: str, quality: str, cookies_netscape: Optional[str]) -> None:
+def _run(
+    job: Job,
+    url: str,
+    quality: str,
+    cookies_netscape: Optional[str],
+    start_time: Optional[float],
+    end_time: Optional[float],
+) -> None:
     def on_progress(percent: float, text: str) -> None:
         if job.cancelled:
             raise Cancelled("Download cancelado.")
@@ -63,7 +77,7 @@ def _run(job: Job, url: str, quality: str, cookies_netscape: Optional[str]) -> N
         job.status = "processing" if percent >= 100 else "downloading"
 
     try:
-        result = VideoDownloader(job.dir, on_progress).download(url, quality, cookies_netscape)
+        result = VideoDownloader(job.dir, on_progress).download(url, quality, cookies_netscape, start_time, end_time)
         job.path, job.title, job.filename = result["path"], result["title"], result["filename"]
         job.percent, job.message = 100.0, f"Concluído: {job.title}"
         job.status = "completed"

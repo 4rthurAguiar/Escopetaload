@@ -35,6 +35,29 @@
         <option value="audio">Apenas Áudio (MP3)</option>
       </select>
 
+      <fieldset class="segmented">
+        <legend>Modo de download</legend>
+        <label><input type="radio" name="mode" value="full" checked /> Completo</label>
+        <label><input type="radio" name="mode" value="clip" /> Trecho</label>
+      </fieldset>
+
+      <div id="clip" class="clip" hidden>
+        <div class="clip-row">
+          <label id="clip-start-label" for="clip-start">Início</label>
+          <input id="clip-start" type="text" placeholder="00:00" autocomplete="off" />
+          <button type="button" class="icon-btn" data-target="clip-start" title="Usar tempo atual do vídeo" aria-label="Usar tempo atual do vídeo" aria-describedby="clip-start-label">⏱</button>
+        </div>
+        <div class="clip-row">
+          <label id="clip-end-label" for="clip-end">Fim</label>
+          <input id="clip-end" type="text" placeholder="até o fim" autocomplete="off" />
+          <button type="button" class="icon-btn" data-target="clip-end" title="Usar tempo atual do vídeo" aria-label="Usar tempo atual do vídeo" aria-describedby="clip-end-label">⏱</button>
+        </div>
+        <p class="hint">Formato: mm:ss, hh:mm:ss ou só números (ex.: 1900 → 19:00). Deixe Fim vazio para ir até o final.</p>
+        <p id="clip-unsupported" class="hint warn" hidden>O backend conectado é antigo e não suporta recorte de trecho. Atualize ou reinicie o backend, ou troque a porta em ⚙.</p>
+        <p id="clip-ffmpeg" class="hint warn" hidden>O recorte de trecho precisa do FFmpeg instalado no backend.</p>
+        <p id="clip-feedback" class="hint" aria-live="polite"></p>
+      </div>
+
       <label class="check"><input id="use-cookies" type="checkbox" /> Usar cookies da sessão</label>
 
       <button id="download" class="primary">Baixar</button>

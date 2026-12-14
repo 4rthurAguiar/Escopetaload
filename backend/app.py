@@ -4,6 +4,7 @@ API HTTP do EscopetaLoad: cria jobs de download, transmite progresso via SSE e e
 
 import asyncio
 import json
+import math
 import re
 import time
 from contextlib import asynccontextmanager
@@ -56,6 +57,9 @@ class DownloadRequest(BaseModel):
     url: str = Field(max_length=2048)
     quality: Literal["best", "720p", "audio"] = "best"
     cookies_netscape: Optional[str] = Field(None, max_length=1_000_000)
+    # Trecho em segundos; ambos None = download completo
+    start_time: Optional[float] = None
+    end_time: Optional[float] = None
 
 
 def get_job(job_id: str) -> jobs.Job:
@@ -67,7 +71,13 @@ def get_job(job_id: str) -> jobs.Job:
 
 @app.get("/api/health")
 def health():
-    return {"status": "ok", "ffmpeg": bool(get_ffmpeg_path()), "yt_dlp_version": yt_dlp.version.__version__}
+    # "clip" anuncia suporte a start_time/end_time: backends antigos ignorariam os campos e baixariam tudo
+    return {
+        "status": "ok",
+        "ffmpeg": bool(get_ffmpeg_path()),
+        "clip": True,
+        "yt_dlp_version": yt_dlp.version.__version__,
+    }
 
 
 @router.post("", status_code=202)
@@ -77,7 +87,16 @@ def create_download(req: DownloadRequest):
         raise HTTPException(400, "URL inválida! Insira um link válido do YouTube ou Instagram.")
     if not re.match(r"^https?://", url, re.IGNORECASE):
         url = "https://" + url
-    return {"job_id": jobs.create(url, req.quality, req.cookies_netscape).id}
+    start, end = req.start_time, req.end_time
+    if any(t is not None and (not math.isfinite(t) or t < 0) for t in (start, end)):
+        raise HTTPException(400, "Tempo inválido: use segundos não negativos.")
+    if end is not None and end <= 0:
+        raise HTTPException(400, "O tempo final deve ser maior que zero.")
+    if start is not None and end is not None and end <= start:
+        raise HTTPException(400, "O tempo final deve ser maior que o tempo inicial.")
+    if (start is not None or end is not None) and not get_ffmpeg_path():
+        raise HTTPException(400, "Recorte de trecho requer FFmpeg instalado.")
+    return {"job_id": jobs.create(url, req.quality, req.cookies_netscape, start, end).id}
 
 
 @router.get("/{job_id}/events")

@@ -1,3 +1,4 @@
+import { formatTime, parseTime, validateRange } from '../time';
 import { isInstagramUrl, isValidUrl, isYoutubeUrl } from '../validators';
 import {
   COOKIE_ORIGINS,
@@ -24,6 +25,13 @@ const offline = $('offline');
 const settingsForm = $<HTMLFormElement>('settings');
 const settingsToggle = $<HTMLButtonElement>('settings-toggle');
 const backendUrlInput = $<HTMLInputElement>('backend-url');
+const clip = $('clip');
+const clipStart = $<HTMLInputElement>('clip-start');
+const clipEnd = $<HTMLInputElement>('clip-end');
+const clipFfmpeg = $('clip-ffmpeg');
+const clipUnsupported = $('clip-unsupported');
+const clipFeedback = $('clip-feedback');
+const isClip = () => document.querySelector<HTMLInputElement>('input[name="mode"]:checked')?.value === 'clip';
 
 function updatePlatform(): void {
   const url = urlInput.value;
@@ -47,12 +55,16 @@ function render(job: JobState): void {
 
 async function checkHealth(): Promise<void> {
   const backendUrl = await getBackendUrl();
-  let ok = false;
+  let health: { ffmpeg?: boolean; clip?: boolean } | null = null;
   try {
-    ok = (await fetch(`${backendUrl}/api/health`, { signal: AbortSignal.timeout(3000) })).ok;
+    const res = await fetch(`${backendUrl}/api/health`, { signal: AbortSignal.timeout(3000) });
+    if (res.ok) health = await res.json();
   } catch {
     // offline
   }
+  const ok = !!health;
+  clipFfmpeg.hidden = health?.ffmpeg !== false;
+  clipUnsupported.hidden = !health || health.clip === true;
   backendStatus.textContent = ok ? 'Conectado' : 'Offline';
   backendStatus.className = `pill ${ok ? 'online' : 'offline'}`;
   offline.hidden = ok;
@@ -81,6 +93,44 @@ chrome.storage.session.onChanged.addListener((changes) => {
 
 urlInput.addEventListener('input', updatePlatform);
 
+document.querySelectorAll('input[name="mode"]').forEach((radio) =>
+  radio.addEventListener('change', () => {
+    clip.hidden = !isClip();
+  }),
+);
+
+/** Mostra na hora como o tempo foi entendido: "1900" vira "19:00". */
+function normalizeTime(input: HTMLInputElement): void {
+  const seconds = parseTime(input.value);
+  if (seconds !== null) input.value = formatTime(seconds);
+}
+
+[clipStart, clipEnd].forEach((input) => input.addEventListener('blur', () => normalizeTime(input)));
+
+async function useVideoTime(input: HTMLInputElement): Promise<void> {
+  clipFeedback.textContent = '';
+  try {
+    // activeTab libera a aba ativa enquanto o popup está aberto: sem permissão de host ampla
+    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    const [res] = await chrome.scripting.executeScript({
+      target: { tabId: tab.id! },
+      func: () => document.querySelector('video')?.currentTime ?? null,
+    });
+    const time = res?.result;
+    if (typeof time === 'number' && Number.isFinite(time)) {
+      input.value = formatTime(time);
+      return;
+    }
+    clipFeedback.textContent = 'Nenhum vídeo encontrado nesta aba.';
+  } catch {
+    clipFeedback.textContent = 'Não foi possível ler o vídeo desta aba.';
+  }
+}
+
+clip.querySelectorAll<HTMLButtonElement>('button[data-target]').forEach((btn) =>
+  btn.addEventListener('click', () => void useVideoTime($<HTMLInputElement>(btn.dataset.target!))),
+);
+
 quality.addEventListener('change', () => void chrome.storage.local.set({ quality: quality.value }));
 
 useCookies.addEventListener('change', async () => {
@@ -97,8 +147,25 @@ downloadBtn.addEventListener('click', () => {
     render({ status: 'error', percent: 0, message: '', error: 'URL inválida! Insira um link válido do YouTube ou Instagram.' });
     return;
   }
+  if (isClip() && !clipUnsupported.hidden) {
+    render({ status: 'error', percent: 0, message: '', error: clipUnsupported.textContent ?? '' });
+    return;
+  }
+  if (isClip()) [clipStart, clipEnd].forEach(normalizeTime);
+  const range = isClip() ? validateRange(clipStart.value, clipEnd.value) : null;
+  if (range && !range.ok) {
+    render({ status: 'error', percent: 0, message: '', error: range.error });
+    return;
+  }
   render({ status: 'queued', percent: 0, message: 'Preparando download...' });
-  const msg: StartMessage = { type: 'start', url, quality: quality.value as Quality, useCookies: useCookies.checked };
+  const msg: StartMessage = {
+    type: 'start',
+    url,
+    quality: quality.value as Quality,
+    useCookies: useCookies.checked,
+    startTime: range?.startTime,
+    endTime: range?.endTime,
+  };
   void chrome.runtime.sendMessage(msg);
 });
 

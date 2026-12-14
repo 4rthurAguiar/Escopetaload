@@ -21,7 +21,7 @@
     "service_worker": "background.js",
     "type": "module"
   },
-  "permissions": ["activeTab", "downloads", "storage", "notifications"],
+  "permissions": ["activeTab", "downloads", "storage", "notifications", "scripting"],
   "host_permissions": ["http://127.0.0.1/*", "http://localhost/*"],
   "optional_permissions": ["cookies"],
   "optional_host_permissions": ["*://*.youtube.com/*", "*://*.instagram.com/*"]

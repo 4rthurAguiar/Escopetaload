@@ -7,9 +7,32 @@ leitura de cookies do navegador no disco: cookies chegam opcionalmente em format
 import os
 import shutil
 import tempfile
-from typing import Any, Callable, Dict, Optional
+import threading
+from typing import Any, Callable, Dict, Optional, Tuple
 
 import yt_dlp
+
+
+def format_clip_time(seconds: float) -> str:
+    """Formata segundos para nome de arquivo seguro no Windows: 75 -> 01m15s, 3725 -> 1h02m05s."""
+    hours, rest = divmod(int(seconds), 3600)
+    minutes, secs = divmod(rest, 60)
+    return f"{hours}h{minutes:02d}m{secs:02d}s" if hours else f"{minutes:02d}m{secs:02d}s"
+
+
+def parse_ffmpeg_progress(text: str, target_duration: float) -> Tuple[Optional[float], str]:
+    """Lê a saída de `ffmpeg -progress`: devolve (percentual limitado a 99, velocidade) do último bloco válido."""
+    out_us, speed = None, ""
+    for line in text.splitlines():
+        key, _, value = line.strip().partition("=")
+        if key == "out_time_us" and value.isdigit():  # ignora "N/A" e negativos do início
+            out_us = int(value)
+        elif key == "speed" and value and value != "N/A":
+            speed = value
+    if out_us is None or target_duration <= 0:
+        return None, speed
+    # 99 no máximo: em jobs.py 100% já significa "processing"; o hook "finished" do yt-dlp é que fecha em 100
+    return min(99.0, out_us / 1_000_000 / target_duration * 100.0), speed
 
 
 def get_ffmpeg_path() -> Optional[str]:
@@ -25,6 +48,9 @@ class VideoDownloader:
     Controlador de downloads utilizando a engine yt-dlp.
     Oferece suporte a seleção de qualidade, cookies opcionais e monitoramento de progresso.
     """
+
+    clip = False  # True durante o download de um trecho
+    target_duration = 0.0  # duração esperada do trecho, em segundos (0 = desconhecida)
 
     def __init__(
         self,
@@ -68,7 +94,13 @@ class VideoDownloader:
             if eta:
                 details.append(f"ETA: {eta}")
 
-            info_text = f"Baixando{stream_tag}: {percent:.1f}%"
+            if self.clip and not total:
+                # Recorte via FFmpeg não informa o tamanho total: mostra o que já baixou em vez de 0.0% parado
+                info_text = f"Baixando trecho{stream_tag}..."
+                if downloaded:
+                    info_text += f" {yt_dlp.utils.format_bytes(downloaded)}"
+            else:
+                info_text = f"{'Baixando trecho' if self.clip else 'Baixando'}{stream_tag}: {percent:.1f}%"
             if details:
                 info_text += f" ({', '.join(details)})"
 
@@ -79,9 +111,38 @@ class VideoDownloader:
             stream_tag = f" [{ext.upper()}]" if ext else ""
             self.progress_callback(100.0, f"Download{stream_tag} finalizado! Processando...")
 
-    def _get_options(self, quality: str, cookiefile: Optional[str] = None) -> Dict[str, Any]:
+    def _watch_progress(self, progress_file: str, stop: threading.Event) -> None:
+        """Repassa o progresso real do corte (tempo já gravado / duração do trecho) sem nunca regredir."""
+        best = 0.0
+        while not stop.wait(0.3):
+            try:
+                with open(progress_file, encoding="utf-8", errors="ignore") as f:
+                    percent, speed = parse_ffmpeg_progress(f.read(), self.target_duration)
+            except OSError:
+                continue  # arquivo ocupado pelo FFmpeg neste instante: tenta na próxima volta
+            if percent is None or percent <= best:
+                continue
+            best = percent
+            try:
+                self.progress_callback(percent, f"Baixando trecho: {percent:.1f}%" + (f" ({speed})" if speed else ""))
+            except Exception:
+                return  # Cancelled: o hook do yt-dlp repete o cancelamento quando o corte termina
+
+    def _get_options(
+        self,
+        quality: str,
+        cookiefile: Optional[str] = None,
+        start_time: Optional[float] = None,
+        end_time: Optional[float] = None,
+        progress_file: Optional[str] = None,
+    ) -> Dict[str, Any]:
         """Gera o dicionário de opções para o YoutubeDL."""
-        outtmpl = os.path.join(self.output_dir, "%(title).120s [%(id)s].%(ext)s")
+        clip = start_time is not None or end_time is not None
+        start = start_time if start_time is not None else 0.0
+        end = end_time if end_time is not None else float("inf")
+        # Sufixo do trecho evita sobrescrever o vídeo completo ou outros trechos do mesmo vídeo
+        suffix = f" {format_clip_time(start)}-{format_clip_time(end) if end_time is not None else 'fim'}" if clip else ""
+        outtmpl = os.path.join(self.output_dir, f"%(title).120s [%(id)s]{suffix}.%(ext)s")
 
         ydl_opts: Dict[str, Any] = {
             "outtmpl": outtmpl,
@@ -116,18 +177,49 @@ class VideoDownloader:
         if cookiefile:
             ydl_opts["cookiefile"] = cookiefile
 
+        if clip:
+            ranges = yt_dlp.utils.download_range_func(None, [(start, end)])
+
+            def download_ranges(info: Dict[str, Any], ydl: Any):
+                duration = info.get("duration")
+                if duration and start >= duration:
+                    raise ValueError(
+                        f"O início do trecho ({format_clip_time(start)}) passa da duração do vídeo "
+                        f"({format_clip_time(duration)})."
+                    )
+                effective_end = min(end, duration) if duration else end
+                self.target_duration = max(effective_end - start, 0.0) if effective_end != float("inf") else 0.0
+                return ranges(info, ydl)
+
+            # Sem force_keyframes_at_cuts o FFmpeg usa -c copy: qualidade original e corte em segundos, mas o
+            # início cai no keyframe anterior, então o trecho pode sair alguns segundos maior
+            ydl_opts["download_ranges"] = download_ranges
+            # Com -c copy o FFmpeg mantém o áudio anterior ao início (um WebM de 5s-12s saía com 12s): descarta-o
+            ffmpeg_out = ["-copypriorss:a", "0"]
+            if progress_file:
+                ffmpeg_out += ["-progress", progress_file, "-stats_period", "0.5"]
+            ydl_opts["external_downloader_args"] = {"ffmpeg_o": ffmpeg_out}
+
         return ydl_opts
 
     def download(
-        self, url: str, quality: str = "best", cookies_netscape: Optional[str] = None
+        self,
+        url: str,
+        quality: str = "best",
+        cookies_netscape: Optional[str] = None,
+        start_time: Optional[float] = None,
+        end_time: Optional[float] = None,
     ) -> Dict[str, str]:
         """
-        Executa o download do vídeo a partir da URL.
+        Executa o download do vídeo a partir da URL (inteiro ou só o trecho start_time..end_time, em segundos).
         Retorna {"path", "title", "filename"} do arquivo final pós-processado.
         """
+        self.clip = start_time is not None or end_time is not None
         if self.progress_callback:
             if quality == "audio" and not get_ffmpeg_path():
                 self.progress_callback(0.0, "Aviso: FFmpeg não encontrado. O áudio será salvo em formato nativo.")
+            elif self.clip:
+                self.progress_callback(0.0, "Obtendo informações do trecho...")
             else:
                 self.progress_callback(0.0, "Iniciando conexão e obtendo informações...")
 
@@ -138,15 +230,32 @@ class VideoDownloader:
             with os.fdopen(fd, "w", encoding="utf-8") as f:
                 f.write(cookies_netscape)
 
+        # O yt-dlp não emite progresso enquanto o FFmpeg corta: lemos o `-progress` do FFmpeg numa thread
+        progress_file, stop, watcher = None, threading.Event(), None
+        self.target_duration = 0.0
+        if self.clip and self.progress_callback:
+            fd, progress_file = tempfile.mkstemp(prefix="escopetaload-progress-", suffix=".txt")
+            os.close(fd)
+            watcher = threading.Thread(target=self._watch_progress, args=(progress_file, stop), daemon=True)
+
         try:
-            with yt_dlp.YoutubeDL(self._get_options(quality, cookiefile)) as ydl:
+            opts = self._get_options(quality, cookiefile, start_time, end_time, progress_file)
+            if watcher:
+                watcher.start()
+            with yt_dlp.YoutubeDL(opts) as ydl:
                 info = ydl.extract_info(url, download=True)
         finally:
-            if cookiefile:
-                os.remove(cookiefile)
+            stop.set()
+            if watcher and watcher.is_alive():
+                watcher.join()
+            for temp in (cookiefile, progress_file):
+                if temp:
+                    os.remove(temp)
 
         downloads = (info or {}).get("requested_downloads") or []
         path = downloads[0].get("filepath") if downloads else None
+        if self.clip and (not path or not os.path.isfile(path) or not os.path.getsize(path)):
+            raise RuntimeError("O trecho recortado não foi gerado ou ficou vazio. Confira os tempos de início e fim.")
         if not path or not os.path.isfile(path):
             raise RuntimeError("Arquivo final não encontrado após o download.")
 

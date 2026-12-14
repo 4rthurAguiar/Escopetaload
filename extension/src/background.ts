@@ -36,18 +36,26 @@ async function errorDetail(res: Response): Promise<string> {
   return `HTTP ${res.status}`;
 }
 
-async function run({ url, quality, useCookies }: StartMessage): Promise<void> {
+async function run({ url, quality, useCookies, startTime, endTime }: StartMessage): Promise<void> {
   const base = await getBackendUrl();
   let jobId: string | undefined;
 
   try {
     await setState({ status: 'queued', percent: 0, message: 'Enviando para o backend...' });
+    if (startTime !== undefined || endTime !== undefined) {
+      // Backend antigo ignora start_time/end_time e baixaria o vídeo inteiro em silêncio
+      const health = await (await fetch(`${base}/api/health`)).json().catch(() => ({}));
+      if (health?.clip !== true) {
+        throw new Error('O backend conectado não suporta recorte de trecho. Atualize ou reinicie o backend.');
+      }
+    }
     const cookies_netscape = useCookies ? await getCookiesNetscape(url) : undefined;
 
     const created = await fetch(`${base}/api/downloads`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ url, quality, cookies_netscape }),
+      // JSON.stringify omite campos undefined: start_time/end_time só vão quando definidos
+      body: JSON.stringify({ url, quality, cookies_netscape, start_time: startTime, end_time: endTime }),
     });
     if (!created.ok) throw new Error(await errorDetail(created));
     jobId = (await created.json()).job_id as string;

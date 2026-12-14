@@ -108,7 +108,7 @@ Se downloads do YouTube começarem a falhar, atualize o `yt-dlp` primeiro: o You
 | Método | Rota | Descrição |
 |---|---|---|
 | `GET` | `/api/health` | `{ status, ffmpeg, yt_dlp_version }` |
-| `POST` | `/api/downloads` | `{ url, quality: "best" \| "720p" \| "audio", cookies_netscape? }` → `202 { job_id }` |
+| `POST` | `/api/downloads` | `{ url, quality: "best" \| "720p" \| "audio", cookies_netscape?, start_time?, end_time? }` (trecho em segundos, requer FFmpeg) → `202 { job_id }` |
 | `GET` | `/api/downloads/{id}/events` | SSE com `{ status, percent, message, title?, filename?, error? }` até `completed`/`error` |
 | `GET` | `/api/downloads/{id}/file` | Entrega o arquivo e apaga os temporários do job |
 | `DELETE` | `/api/downloads/{id}` | Cancela o job e limpa os temporários |

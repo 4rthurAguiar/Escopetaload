@@ -55,13 +55,14 @@ const sniffed: MediaItem = {
   headers: { Referer: 'https://site.com/', Origin: 'https://site.com' },
 };
 const sendMessage = vi.fn();
+let onSessionChanged: (changes: Record<string, { newValue?: unknown }>) => void;
 vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new TypeError('Failed to fetch'))); // backend offline
 vi.stubGlobal('chrome', {
   storage: {
     local: { get: async () => ({}), set: async () => {} },
     session: {
       get: async (key: string) => (key === 'media_7' ? { media_7: [sniffed] } : {}),
-      onChanged: { addListener: () => {} },
+      onChanged: { addListener: (fn: typeof onSessionChanged) => (onSessionChanged = fn) },
     },
   },
   tabs: { query: async () => [{ id: 7, url: tabUrl }], reload: async () => {} },
@@ -78,4 +79,12 @@ it('mídia já marcada envia a URL atual e os headers capturados', async () => {
   const msg = sendMessage.mock.calls[0][0] as StartMessage;
   expect(msg.url).toBe(sniffed.url);
   expect(msg.headers).toEqual(sniffed.headers);
+});
+
+it('download recusado por DRM mostra o aviso, e some no próximo download', () => {
+  expect(elements.drm.hidden).toBe(true);
+  onSessionChanged({ job: { newValue: { status: 'error', percent: 0, message: '', error: 'Este vídeo é protegido por DRM e não pode ser baixado' } } });
+  expect(elements.drm.hidden).toBe(false);
+  onSessionChanged({ job: { newValue: { status: 'queued', percent: 0, message: 'Na fila...' } } });
+  expect(elements.drm.hidden).toBe(true);
 });

@@ -52,8 +52,6 @@ export const TERMINAL: JobStatus[] = ['completed', 'error'];
 
 export const DEFAULT_BACKEND_URL = 'http://127.0.0.1:8765';
 
-export const COOKIE_ORIGINS = ['*://*.youtube.com/*', '*://*.instagram.com/*'];
-
 export async function getBackendUrl(): Promise<string> {
   const { backendUrl } = (await chrome.storage.local.get('backendUrl')) as { backendUrl?: string };
   return backendUrl || DEFAULT_BACKEND_URL;

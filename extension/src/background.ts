@@ -52,7 +52,8 @@ async function run({ url, quality, useCookies, startTime, endTime, headers }: St
         throw new Error('O backend conectado não suporta recorte de trecho. Atualize ou reinicie o backend.');
       }
     }
-    const cookies_netscape = useCookies ? await getCookiesNetscape(url) : undefined;
+    // Mídia do sniffer: o Referer é a página, cujos cookies somam aos do CDN
+    const cookies_netscape = useCookies ? await getCookiesNetscape(url, headers?.Referer) : undefined;
 
     const created = await fetch(`${base}/api/downloads`, {
       method: 'POST',

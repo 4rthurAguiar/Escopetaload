@@ -3,7 +3,6 @@ import { getMedia, sameMedia } from '../sniffer';
 import { formatTime, parseTime, validateRange } from '../time';
 import { isInstagramUrl, isValidUrl, isYoutubeUrl } from '../validators';
 import {
-  COOKIE_ORIGINS,
   DEFAULT_BACKEND_URL,
   TERMINAL,
   getBackendUrl,
@@ -45,17 +44,23 @@ let pageUrl = '';
 let probe: ProbeResult | null | undefined; // undefined = analisando; null = sem resultado
 let selectedHeaders: Record<string, string> | undefined;
 let probeSeq = 0; // só a análise mais recente pode atualizar a tela
+let streamDrm = false; // stream .m3u8/.mpd escolhido no sniffer tem DRM
+let jobDrm = false; // download terminou recusado por DRM
+
+function showDrm(): void {
+  drm.hidden = !(probe?.has_drm || streamDrm || jobDrm);
+}
 
 /** Lista a página (se o yt-dlp achou formatos) e as mídias que o sniffer capturou nesta aba. */
 async function renderMedia(): Promise<void> {
-  const choices: { label: string; url: string; headers?: Record<string, string> }[] = [];
+  const choices: { label: string; url: string; ext?: string; headers?: Record<string, string> }[] = [];
   if (probe?.formats.length) {
     const duration = probe.duration ? ` (${formatTime(probe.duration)})` : '';
     choices.push({ label: `Página: ${probe.title ?? pageUrl}${duration}${probe.is_live ? ' · AO VIVO' : ''}`, url: pageUrl });
   }
   for (const m of tabId === undefined ? [] : await getMedia(tabId)) {
     const size = m.size ? ` · ${(m.size / 1048576).toFixed(1)} MB` : '';
-    choices.push({ label: `${m.ext.toUpperCase()}${size} · ${new URL(m.url).hostname}`, url: m.url, headers: m.headers });
+    choices.push({ label: `${m.ext.toUpperCase()}${size} · ${new URL(m.url).hostname}`, url: m.url, ext: m.ext, headers: m.headers });
   }
   mediaList.replaceChildren(
     ...choices.map((choice) => {
@@ -73,33 +78,49 @@ async function renderMedia(): Promise<void> {
         urlInput.value = choice.url;
         selectedHeaders = choice.headers;
         updatePlatform();
+        if (choice.ext === 'm3u8' || choice.ext === 'mpd') void checkStreamDrm(choice.url, choice.headers);
       });
       label.title = choice.url;
       label.append(input, ` ${choice.label}`);
       return label;
     }),
   );
-  drm.hidden = !probe?.has_drm;
+  showDrm();
   redetect.hidden = probe === undefined || choices.length > 0;
   probeStatus.textContent = probe === undefined ? 'Analisando a página...' : choices.length ? '' : 'Nenhuma mídia detectada nesta aba.';
+}
+
+/** POST /api/probe; null se o backend estiver offline, demorar demais ou não reconhecer a URL. */
+async function fetchProbe(url: string, headers?: Record<string, string>): Promise<ProbeResult | null> {
+  try {
+    const cookies_netscape = useCookies.checked ? await getCookiesNetscape(url, headers?.Referer) : undefined;
+    const res = await fetch(`${await getBackendUrl()}/api/probe`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url, cookies_netscape, headers }),
+      signal: AbortSignal.timeout(30000),
+    });
+    return res.ok ? await res.json() : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Avisa DRM no stream escolhido antes de o usuário tentar baixar (o backend recusaria de todo jeito). */
+async function checkStreamDrm(url: string, headers?: Record<string, string>): Promise<void> {
+  streamDrm = false;
+  showDrm();
+  const result = await fetchProbe(url, headers);
+  if (!sameMedia(urlInput.value.trim(), url)) return; // usuário já escolheu outra coisa
+  streamDrm = !!result?.has_drm;
+  showDrm();
 }
 
 async function runProbe(): Promise<void> {
   const seq = ++probeSeq;
   probe = undefined;
   void renderMedia();
-  let result: ProbeResult | null = null;
-  try {
-    const res = await fetch(`${await getBackendUrl()}/api/probe`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ url: pageUrl, cookies_netscape: useCookies.checked ? await getCookiesNetscape(pageUrl) : undefined }),
-      signal: AbortSignal.timeout(30000),
-    });
-    if (res.ok) result = await res.json();
-  } catch {
-    // backend offline ou yt-dlp demorou demais: o sniffer ainda pode ter achado algo
-  }
+  const result = await fetchProbe(pageUrl); // null: o sniffer ainda pode ter achado algo
   if (seq !== probeSeq) return;
   probe = result;
   await renderMedia();
@@ -123,6 +144,8 @@ function render(job: JobState): void {
   status.textContent = job.status === 'error' ? `Erro no download: ${job.error ?? job.message}` : job.message;
   downloadBtn.disabled = active;
   downloadBtn.textContent = active ? 'Baixando...' : 'Baixar';
+  jobDrm = job.status === 'error' && /\bDRM\b/.test(job.error ?? '');
+  showDrm();
 }
 
 async function checkHealth(): Promise<void> {
@@ -148,7 +171,7 @@ async function init(): Promise<void> {
 
   const prefs = await chrome.storage.local.get(['quality', 'useCookies']);
   quality.value = (prefs.quality as Quality) || 'best';
-  useCookies.checked = !!prefs.useCookies && (await chrome.permissions.contains({ permissions: ['cookies'], origins: COOKIE_ORIGINS }));
+  useCookies.checked = !!prefs.useCookies && (await chrome.permissions.contains({ permissions: ['cookies'] }));
 
   const { job } = (await chrome.storage.session.get('job')) as { job?: JobState };
   if (job) render(job);
@@ -171,6 +194,7 @@ chrome.storage.session.onChanged.addListener((changes) => {
 
 urlInput.addEventListener('input', () => {
   selectedHeaders = undefined; // URL digitada não herda os headers da mídia capturada
+  streamDrm = false;
   updatePlatform();
   void renderMedia();
 });
@@ -226,7 +250,7 @@ quality.addEventListener('change', () => void chrome.storage.local.set({ quality
 useCookies.addEventListener('change', async () => {
   // permissions.request precisa ser a primeira chamada do gesto do usuário (sem await antes)
   if (useCookies.checked) {
-    useCookies.checked = await chrome.permissions.request({ permissions: ['cookies'], origins: COOKIE_ORIGINS });
+    useCookies.checked = await chrome.permissions.request({ permissions: ['cookies'] });
   }
   await chrome.storage.local.set({ useCookies: useCookies.checked });
 });

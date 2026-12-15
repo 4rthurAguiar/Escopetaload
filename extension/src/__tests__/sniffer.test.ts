@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { identity, mediaFromResponse, sameMedia } from '../sniffer';
+import { identity, mediaFromResponse, pickSentHeaders, sameMedia } from '../sniffer';
 
 const res = (url: string, headers: Record<string, string> = {}, initiator = 'https://site.com', type?: string) => ({
   url,
@@ -18,6 +18,14 @@ describe('identity', () => {
     expect(sameMedia(`${SPALLA}`, SPALLA.replace('01a155f9', '11a155f9'))).toBe(false);
     expect(sameMedia('https://cdn.com/v.m3u8?jwt=a&signature=b&exp=1', 'https://cdn.com/v.m3u8')).toBe(true);
     expect(sameMedia('texto qualquer', 'texto qualquer')).toBe(false);
+  });
+
+  it('ignora assinaturas de CDN sem diferenciar maiúsculas', () => {
+    const cloudfront = 'https://d1.cloudfront.net/v/master.m3u8?id=7&Policy=AAA&Key-Pair-Id=K1&Signature=S1';
+    expect(identity(cloudfront)).toBe('https://d1.cloudfront.net/v/master.m3u8?id=7');
+    expect(sameMedia(cloudfront, 'https://d1.cloudfront.net/v/master.m3u8?Signature=S2&Key-Pair-Id=K1&Policy=BBB&id=7')).toBe(true);
+    expect(sameMedia('https://cdn.com/v.mp4?hdnea=a&hdnts=b&AUTH=c&hash=d&HMAC=e', 'https://cdn.com/v.mp4')).toBe(true);
+    expect(sameMedia(cloudfront, cloudfront.replace('id=7', 'id=8'))).toBe(false);
   });
 });
 
@@ -48,6 +56,11 @@ describe('mediaFromResponse', () => {
     ['https://cdn.site.com/play?id=1', { 'Content-Type': 'application/vnd.apple.mpegurl' }, 'm3u8'],
     ['https://cdn.site.com/play?id=2', { 'content-type': 'application/x-mpegURL; charset=utf-8' }, 'm3u8'],
     ['https://cdn.site.com/play?id=3', { 'Content-Type': 'application/dash+xml' }, 'mpd'],
+    ['https://cdn.site.com/play?id=4', { 'Content-Type': 'audio/mpegurl' }, 'm3u8'],
+    ['https://cdn.site.com/play?id=5', { 'Content-Type': 'audio/x-mpegurl' }, 'm3u8'],
+    ['https://cdn.site.com/get?f=9', { 'Content-Type': 'application/octet-stream', 'Content-Disposition': 'attachment; filename="Aula 1.MP4"' }, 'mp4'],
+    ['https://cdn.site.com/get?f=10', { 'Content-Disposition': "attachment; filename*=UTF-8''aula%202.webm" }, 'webm'],
+    [`https://cdn.site.com/v/master.m3u8?Policy=${'p'.repeat(5000)}`, {}, 'm3u8'],
     ['https://cdn.site.com/stream', { 'Content-Type': 'video/mp4' }, 'mp4'],
     ['https://cdn.site.com/stream', { 'Content-Type': 'audio/mpeg' }, 'mpeg'],
   ])('detecta %s', (url, headers, ext) => {
@@ -63,7 +76,9 @@ describe('mediaFromResponse', () => {
     ['https://scontent.cdninstagram.com/v/x.mp4', {}],
     ['http://127.0.0.1:8765/api/downloads/1/file', { 'Content-Type': 'video/mp4' }],
     ['http://192.168.0.10/video.mp4', {}],
-    [`https://cdn.site.com/${'a'.repeat(2048)}.mp4`, {}],
+    [`https://cdn.site.com/${'a'.repeat(8192)}.mp4`, {}],
+    ['https://cdn.site.com/get?f=1', { 'Content-Type': 'text/html', 'Content-Disposition': 'inline; filename="x.mp4"' }],
+    ['https://cdn.site.com/get?f=2', { 'Content-Type': 'application/octet-stream', 'Content-Disposition': 'attachment; filename="a.zip"' }],
   ])('ignora %s', (url, headers) => {
     expect(mediaFromResponse(res(url, headers))).toBeNull();
   });
@@ -76,6 +91,23 @@ describe('mediaFromResponse', () => {
       size: 1234,
       headers: { 'User-Agent': navigator.userAgent, Origin: 'https://site.com', Referer: 'https://site.com/' },
     });
+  });
+
+  it('prefere os headers reais enviados pelo navegador', () => {
+    const sent = { Referer: 'https://site.com/curso/aula-3?t=1', Origin: 'https://site.com', 'User-Agent': 'UA real' };
+    expect(mediaFromResponse(res('https://cdn.site.com/v.m3u8'), sent)?.headers).toEqual(sent);
+    // Referer longo demais para o backend: volta para o initiator
+    const long = { Referer: `https://site.com/?${'x'.repeat(4100)}` };
+    expect(mediaFromResponse(res('https://cdn.site.com/v.m3u8'), long)?.headers).toEqual({
+      'User-Agent': navigator.userAgent, Origin: 'https://site.com', Referer: 'https://site.com/' });
+  });
+
+  it('pickSentHeaders só guarda Referer/Origin/User-Agent', () => {
+    expect(pickSentHeaders([
+      { name: 'referer', value: 'https://site.com/a' }, { name: 'Cookie', value: 'segredo=1' },
+      { name: 'Authorization', value: 'Bearer x' }, { name: 'ORIGIN', value: 'https://site.com' }, { name: 'User-Agent', value: 'UA' },
+    ])).toEqual({ Referer: 'https://site.com/a', Origin: 'https://site.com', 'User-Agent': 'UA' });
+    expect(pickSentHeaders(undefined)).toEqual({});
   });
 
   it('usa o total do Content-Range em respostas parciais e dispensa initiator não-http', () => {

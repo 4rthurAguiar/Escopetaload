@@ -23,6 +23,5 @@
   },
   "permissions": ["activeTab", "downloads", "storage", "notifications", "scripting", "webRequest"],
   "host_permissions": ["http://127.0.0.1/*", "http://localhost/*", "<all_urls>"],
-  "optional_permissions": ["cookies"],
-  "optional_host_permissions": ["*://*.youtube.com/*", "*://*.instagram.com/*"]
+  "optional_permissions": ["cookies"]
 }

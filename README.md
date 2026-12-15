@@ -31,7 +31,7 @@ O **EscopetaLoad** é uma **extensão de navegador (Manifest V3)** para Chrome, 
 - **100% local e gratuito:** nada de servidor, nuvem ou conta. O backend só aceita conexões da própria máquina.
 - **Sem `.exe`:** sem alertas do Windows Defender / SmartScreen. O backend roda com o Python da `.venv`, em segundo plano e sem janela.
 - A extensão captura a URL da aba ativa (YouTube, Instagram ou outro site), detecta os vídeos que a página carrega, mostra o progresso em tempo real e entrega o arquivo pelo gerenciador de downloads do navegador.
-- Cookies só são usados se você ativar **Usar cookies da sessão**. Eles vão da extensão ao backend em formato Netscape, num arquivo temporário apagado logo após o download.
+- Cookies só são usados se você ativar **Usar cookies da sessão**: valem para o domínio do vídeo e da aba atual (no YouTube e no Instagram, o domínio inteiro). Eles vão da extensão só ao backend local em formato Netscape, num arquivo temporário apagado logo após o download.
 
 O aplicativo desktop original (CustomTkinter) continua em `meu_video_downloader/` como legado.
 
@@ -44,7 +44,7 @@ O aplicativo desktop original (CustomTkinter) continua em `meu_video_downloader/
 
 ### 🔒 Por que a extensão pede acesso a todos os sites (`<all_urls>` + `webRequest`)
 
-Para detectar vídeos em qualquer site, a extensão observa (só lê, nunca altera nem bloqueia) as respostas de rede da aba e anota as que são mídia. A lista fica apenas na memória do navegador (`chrome.storage.session`, apagada ao fechar o navegador ou a aba) e só sai dele quando você clica em **Baixar**, e mesmo assim exclusivamente para o seu backend local em `127.0.0.1`/`localhost`. Nada é enviado para servidores externos. O backend recusa URLs da rede local (`localhost`, IPs privados, link-local etc.) para não ser usado como ponte até ela.
+Para detectar vídeos em qualquer site, a extensão observa (só lê, nunca altera nem bloqueia) as respostas de rede da aba e anota as que são mídia. Para o backend repetir o acesso como o navegador, ela também lê (sem alterar) só o `Referer`, o `Origin` e o `User-Agent` dessas requisições; cookies e `Authorization` não são lidos por aí. A lista fica apenas na memória do navegador (`chrome.storage.session`, apagada ao fechar o navegador ou a aba) e só sai dele quando você clica em **Baixar**, e mesmo assim exclusivamente para o seu backend local em `127.0.0.1`/`localhost`. Nada é enviado para servidores externos. O backend recusa URLs da rede local (`localhost`, IPs privados, link-local etc.) para não ser usado como ponte até ela.
 - **Qualidades:** *Melhor Qualidade*, *720p* e *Apenas Áudio (MP3)* (192 kbps). A última escolha é lembrada.
 - **Download em segundo plano:** continua mesmo com o popup fechado. O ícone mostra o progresso (`%`, `✓`, `!`) e uma notificação avisa ao concluir.
 
@@ -114,7 +114,7 @@ Se downloads do YouTube começarem a falhar, atualize o `yt-dlp` primeiro: o You
 |---|---|---|
 | `GET` | `/api/health` | `{ status, ffmpeg, clip, probe, yt_dlp_version }` |
 | `POST` | `/api/probe` | `{ url, cookies_netscape?, headers? }` → `{ title, thumbnail, duration, is_live, has_drm, formats[], audio_langs[], subtitles[] }` (cache de 60s) |
-| `POST` | `/api/downloads` | `{ url, quality: "best" \| "720p" \| "audio", cookies_netscape?, start_time?, end_time?, headers? }` (trecho em segundos, requer FFmpeg; `headers` aceita só `Referer`, `Origin` e `User-Agent`) → `202 { job_id }` |
+| `POST` | `/api/downloads` | `{ url, quality: "best" \| "720p" \| "audio", cookies_netscape?, start_time?, end_time?, headers? }` (trecho em segundos, requer FFmpeg; `url` até 8192 caracteres; `headers` aceita só `Referer`, `Origin` e `User-Agent`) → `202 { job_id }`. Conteúdo com DRM é recusado com mensagem clara |
 | `GET` | `/api/downloads/{id}/events` | SSE com `{ status, percent, message, title?, filename?, error? }` até `completed`/`error` |
 | `GET` | `/api/downloads/{id}/file` | Entrega o arquivo e apaga os temporários do job |
 | `DELETE` | `/api/downloads/{id}` | Cancela o job e limpa os temporários |

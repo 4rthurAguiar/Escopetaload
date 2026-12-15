@@ -292,6 +292,24 @@ class TestVideoDownloader(unittest.TestCase):
         self.assertEqual(result["title"], "Aula 1 - Revisão")
 
     @patch("yt_dlp.YoutubeDL")
+    def test_drm_errors_are_clear(self, mock_ydl_class):
+        drm = Exception("ERROR: [generic] master: This video is DRM protected")
+        fake_ydl(mock_ydl_class, error=drm)
+        # probe: vira has_drm para o popup mostrar o aviso
+        self.assertEqual((probe("https://cdn.s.com/master.m3u8")["has_drm"], probe("https://cdn.s.com/m.mpd")["formats"]),
+                         (True, []))
+        # download: mensagem clara em português, sem tentar contornar
+        with self.assertRaises(RuntimeError) as ctx:
+            VideoDownloader("out").download("https://cdn.s.com/master.m3u8")
+        self.assertIn("protegido por DRM", str(ctx.exception))
+        # outros erros passam intactos
+        fake_ydl(mock_ydl_class, error=Exception("HTTP Error 403: Forbidden"))
+        with self.assertRaisesRegex(Exception, "403"):
+            probe("https://cdn.s.com/master.m3u8")
+        with self.assertRaisesRegex(Exception, "^HTTP Error 403"):
+            VideoDownloader("out").download("https://cdn.s.com/master.m3u8")
+
+    @patch("yt_dlp.YoutubeDL")
     def test_probe_deletes_cookies_on_error(self, mock_ydl_class):
         seen = {}
         fake_ydl(mock_ydl_class, error=Exception("Unsupported URL"), seen=seen)

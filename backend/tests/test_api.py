@@ -147,6 +147,14 @@ class TestApi(unittest.TestCase):
         self.assertNotIn(job_id, jobs.jobs)
         self.assertFalse(os.path.exists(job.dir))
 
+    def test_long_signed_urls(self):
+        with patch.object(jobs, "create", lambda *a: jobs.Job(id="x", dir="")):
+            long_url = VALID_URL + "&sig=" + "a" * (8192 - len(VALID_URL) - 5)
+            self.assertEqual(len(long_url), 8192)
+            self.assertEqual(self.client.post("/api/downloads", json={"url": long_url}).status_code, 202)
+            self.assertEqual(self.client.post("/api/downloads", json={"url": long_url + "a"}).status_code, 422)
+            self.assertEqual(self.client.post("/api/probe", json={"url": long_url + "a"}).status_code, 422)
+
     def test_download_headers_are_whitelisted_and_forwarded(self):
         seen = []
         with patch.object(jobs, "create", lambda *a: seen.append(a) or jobs.Job(id="x", dir="")):

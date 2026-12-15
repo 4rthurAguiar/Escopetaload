@@ -130,7 +130,11 @@ class TestValidators(unittest.TestCase):
             safe_headers({"referer": "https://site.com/v", "ORIGIN": "https://site.com", "User-Agent": "Mozilla/5.0"}),
             {"Referer": "https://site.com/v", "Origin": "https://site.com", "User-Agent": "Mozilla/5.0"},
         )
+        long_referer = "https://site.com/aula?" + "x" * 4000
+        self.assertEqual(safe_headers({"Referer": long_referer}), {"Referer": long_referer})
         for bad in ({"Cookie": "a=b"}, {"Host": "127.0.0.1"}, {"Referer": "https://a\r\nX-Evil: 1"},
+                    {"Referer": "https://site.com/?" + "x" * 4100}, {"Origin": "https://site.com/" + "x" * 2100},
+                    {"Referer": long_referer + "\r\nX-Evil: 1"},
                     {"Origin": "https://a\n"}, {"User-Agent": "x" * 3000}, {"Referer": "a\x00b"}):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 safe_headers(bad)

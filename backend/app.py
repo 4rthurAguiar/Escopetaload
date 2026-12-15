@@ -57,8 +57,12 @@ app.add_middleware(
 router = APIRouter(prefix="/api/downloads")
 
 
+# URLs assinadas de CDN (CloudFront, Akamai...) passam fácil de 2048 caracteres
+MAX_URL_LENGTH = 8192
+
+
 class DownloadRequest(BaseModel):
-    url: str = Field(max_length=2048)
+    url: str = Field(max_length=MAX_URL_LENGTH)
     quality: Literal["best", "720p", "audio"] = "best"
     cookies_netscape: Optional[str] = Field(None, max_length=1_000_000)
     # Trecho em segundos; ambos None = download completo
@@ -69,7 +73,7 @@ class DownloadRequest(BaseModel):
 
 
 class ProbeRequest(BaseModel):
-    url: str = Field(max_length=2048)
+    url: str = Field(max_length=MAX_URL_LENGTH)
     cookies_netscape: Optional[str] = Field(None, max_length=1_000_000)
     headers: Optional[Dict[str, str]] = None
 

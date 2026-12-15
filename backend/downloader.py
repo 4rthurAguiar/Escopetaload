@@ -21,6 +21,9 @@ from yt_dlp.utils.networking import std_headers
 from validators import is_valid_url
 
 SPALLA_REFERER = "https://beyond.spalla.io/"
+DRM_MESSAGE = "Este vídeo é protegido por DRM e não pode ser baixado: o EscopetaLoad não contorna essa proteção."
+# yt-dlp: "This video is DRM protected", "... DRM protected and only images are available..."
+DRM_ERROR = re.compile(r"\bDRM\b")
 UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.IGNORECASE)
 
 
@@ -172,6 +175,10 @@ def probe(url: str, cookies_netscape: Optional[str] = None, headers: Optional[Di
             # shortcut: página com vários vídeos mostra só o primeiro; listar todos quando o popup tiver seletor (Fase 2)
             if info.get("_type") == "playlist" and info.get("entries"):
                 info = next((e for e in info["entries"] if e), {})
+    except Exception as exc:
+        if not DRM_ERROR.search(str(exc)):
+            raise
+        info = {"_has_drm": True}  # extrator recusou por DRM: o popup mostra o aviso em vez de um erro cru
     finally:
         if cookiefile:
             os.remove(cookiefile)
@@ -392,6 +399,10 @@ class VideoDownloader:
                     info = ydl.process_ie_result(info, download=True)
                 else:
                     info = ydl.extract_info(url, download=True)
+        except Exception as exc:
+            if DRM_ERROR.search(str(exc)):
+                raise RuntimeError(DRM_MESSAGE) from exc
+            raise
         finally:
             stop.set()
             if watcher and watcher.is_alive():

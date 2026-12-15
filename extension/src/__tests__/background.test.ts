@@ -5,6 +5,11 @@ import type { JobState, StartMessage } from '../types';
 let listener: (msg: StartMessage) => void;
 let onHeaders: (d: Partial<chrome.webRequest.OnHeadersReceivedDetails>) => void;
 let onRemoved: (tabId: number) => void;
+type Sent = { tabId: number; requestId: string; requestHeaders?: chrome.webRequest.HttpHeader[] };
+let onSend: (d: Sent) => void;
+let sendOptions: string[] = [];
+let onError: (d: { requestId: string }) => void;
+let onCompleted: (d: { requestId: string }) => void;
 let state: JobState | undefined;
 let session: Record<string, unknown> = {};
 let badge = '';
@@ -28,7 +33,14 @@ vi.stubGlobal('chrome', {
   action: { setBadgeText: async ({ text }: { text: string }) => void (badge = text), setBadgeBackgroundColor: async () => {} },
   notifications: { create: () => {} },
   downloads: { download: async () => {} },
-  webRequest: { onHeadersReceived: { addListener: (fn: typeof onHeaders) => (onHeaders = fn) } },
+  webRequest: {
+    onHeadersReceived: { addListener: (fn: typeof onHeaders) => (onHeaders = fn) },
+    onBeforeSendHeaders: {
+      addListener: (fn: typeof onSend, _filter: unknown, options: string[]) => ((onSend = fn), (sendOptions = options)),
+    },
+    onErrorOccurred: { addListener: (fn: typeof onError) => (onError = fn) },
+    onCompleted: { addListener: (fn: typeof onCompleted) => (onCompleted = fn) },
+  },
   tabs: {
     query: async () => [{ id: activeTab }],
     onRemoved: { addListener: (fn: typeof onRemoved) => (onRemoved = fn) },
@@ -36,6 +48,7 @@ vi.stubGlobal('chrome', {
   },
 });
 await import('../background');
+const { pendingHeaders } = await import('../sniffer');
 
 const clipMsg: StartMessage = { type: 'start', url: 'https://youtu.be/jNQXAC9IVRw', quality: 'best', useCookies: false, startTime: 5, endTime: 12 };
 
@@ -120,6 +133,32 @@ describe('background: sniffer de mídias', () => {
 
     onRemoved(2);
     await vi.waitFor(() => expect(session).not.toHaveProperty('media_2'));
+  });
+
+  it('usa o Referer/Origin reais capturados e limpa o mapa temporário', async () => {
+    expect(sendOptions).toEqual(['requestHeaders', 'extraHeaders']); // só leitura: sem 'blocking'
+    onSend({ tabId: 1, requestId: 'r1', requestHeaders: [
+      { name: 'Referer', value: 'https://site.com/curso/aula?id=3' }, { name: 'Origin', value: 'https://site.com' },
+      { name: 'Cookie', value: 'nao=guardar' }] });
+    expect(pendingHeaders.get('r1')).toEqual({ Referer: 'https://site.com/curso/aula?id=3', Origin: 'https://site.com' });
+    onHeaders({ tabId: 1, requestId: 'r1', type: 'xmlhttprequest', url: 'https://cdn.site.com/m.m3u8', initiator: 'https://site.com', responseHeaders: [] });
+    expect(pendingHeaders.has('r1')).toBe(false);
+    await vi.waitFor(() => expect(stored(1)).toHaveLength(1));
+    const [item] = session.media_1 as { headers: Record<string, string> }[];
+    expect(item.headers).toMatchObject({ Referer: 'https://site.com/curso/aula?id=3', Origin: 'https://site.com' });
+
+    onSend({ tabId: 1, requestId: 'r2' });
+    onSend({ tabId: 1, requestId: 'r3' });
+    onSend({ tabId: -1, requestId: 'sem-aba' });
+    onError({ requestId: 'r2' });
+    onCompleted({ requestId: 'r3' });
+    expect(pendingHeaders.size).toBe(0);
+
+    for (let i = 0; i < 600; i++) onSend({ tabId: 1, requestId: `x${i}` });
+    expect(pendingHeaders.size).toBe(500); // teto: os mais antigos saem
+    expect(pendingHeaders.has('x0')).toBe(false);
+    expect(pendingHeaders.has('x599')).toBe(true);
+    pendingHeaders.clear();
   });
 
   it('não sobrescreve o badge de um download em andamento', async () => {

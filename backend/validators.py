@@ -149,7 +149,9 @@ def safe_headers(headers: Optional[Dict[str, str]]) -> Optional[Dict[str, str]]:
         canonical = ALLOWED_HEADERS.get(name.strip().lower())
         if not canonical:
             raise ValueError(f"Header não permitido: {name}")
-        if not isinstance(value, str) or len(value) > 2048 or CONTROL_CHARS.search(value):
+        # Referer é a URL da página, que pode ter query longa
+        limit = 4096 if canonical == "Referer" else 2048
+        if not isinstance(value, str) or len(value) > limit or CONTROL_CHARS.search(value):
             raise ValueError(f"Valor inválido no header {canonical}.")
         clean[canonical] = value
     return clean

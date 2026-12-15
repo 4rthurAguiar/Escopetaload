@@ -1,6 +1,6 @@
 /** Exportação opcional dos cookies da sessão no formato Netscape aceito pelo yt-dlp. */
 
-import { isInstagramUrl, isYoutubeUrl } from './validators';
+import { isInstagramUrl, isValidUrl, isYoutubeUrl } from './validators';
 
 export function toNetscape(cookies: chrome.cookies.Cookie[]): string {
   const lines = cookies.map((c) =>
@@ -18,8 +18,18 @@ export function toNetscape(cookies: chrome.cookies.Cookie[]): string {
   return ['# Netscape HTTP Cookie File', ...lines, ''].join('\n');
 }
 
-/** Só YouTube/Instagram têm permissão de cookies: outros sites seguem sem (undefined). */
-export async function getCookiesNetscape(url: string): Promise<string | undefined> {
+/**
+ * Cookies que o navegador mandaria para a URL (YouTube/Instagram: o domínio inteiro, como antes).
+ * `extraUrl` (a página de origem) soma os cookies dela aos do CDN da mídia, sem duplicar.
+ * Vão só para o backend local, que grava num temporário apagado ao terminar.
+ */
+export async function getCookiesNetscape(url: string, extraUrl?: string): Promise<string | undefined> {
+  if (!chrome.cookies) return undefined; // permissão opcional "cookies" não concedida
   const domain = isYoutubeUrl(url) ? 'youtube.com' : isInstagramUrl(url) ? 'instagram.com' : null;
-  return domain ? toNetscape(await chrome.cookies.getAll({ domain })) : undefined;
+  const queries: chrome.cookies.GetAllDetails[] = domain
+    ? [{ domain }]
+    : [url, extraUrl].filter((u): u is string => !!u && isValidUrl(u)).map((u) => ({ url: u }));
+  const all = (await Promise.all(queries.map((q) => chrome.cookies.getAll(q)))).flat();
+  const unique = [...new Map(all.map((c) => [`${c.domain}|${c.path}|${c.name}`, c])).values()];
+  return unique.length ? toNetscape(unique) : undefined;
 }

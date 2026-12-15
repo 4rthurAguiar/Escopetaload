@@ -41,6 +41,9 @@ O aplicativo desktop original (CustomTkinter) continua em `meu_video_downloader/
 
 - **YouTube:** vídeos, Shorts, lives gravadas, embeds e links `youtu.be`. **Instagram:** Reels, Posts de vídeo e IGTV.
 - **Outros sites:** qualquer página `http(s)` suportada pelo `yt-dlp` (1.000+ sites) e streams diretos `.m3u8` (HLS), `.mpd` (DASH), `.mp4`, `.webm` e `.m4a` detectados na aba. O ícone mostra quantas mídias foram detectadas; se a lista vier vazia, use **Não achou o vídeo? Recarregar detecção**. Conteúdo com **DRM** é sinalizado e não é baixado.
+- **Cards de mídia:** cada mídia detectada mostra thumbnail, título, duração/tamanho e tags (`1080p`, `HLS`, `DASH`, `MP4`, `Spalla`, `AO VIVO`, `Áudio`), com botões rápidos **Baixar**, **Áudio** (MP3), **Recortar**, **Copiar** (URL) e **Detalhes** (resolução, codecs, bitrate, tamanho, idiomas, headers e URL).
+- **Qualidade:** Melhor, 1080p, 720p, 480p, Apenas Áudio (MP3) ou um formato exato detectado na página (grupo **Formatos detectados**).
+- **Preferências (⚙, salvas no navegador):** container MP4/MKV, idiomas de áudio preferidos (sem falhar se não houver a faixa), priorizar áudio original, legendas embutidas com idiomas, limite de 2 MB/s em URLs do YouTube e **Sempre baixar apenas áudio neste site**.
 
 ### 🔒 Por que a extensão pede acesso a todos os sites (`<all_urls>` + `webRequest`)
 
@@ -113,8 +116,8 @@ Se downloads do YouTube começarem a falhar, atualize o `yt-dlp` primeiro: o You
 | Método | Rota | Descrição |
 |---|---|---|
 | `GET` | `/api/health` | `{ status, ffmpeg, clip, probe, yt_dlp_version }` |
-| `POST` | `/api/probe` | `{ url, cookies_netscape?, headers? }` → `{ title, thumbnail, duration, is_live, has_drm, formats[], audio_langs[], subtitles[] }` (cache de 60s) |
-| `POST` | `/api/downloads` | `{ url, quality: "best" \| "720p" \| "audio", cookies_netscape?, start_time?, end_time?, headers? }` (trecho em segundos, requer FFmpeg; `url` até 8192 caracteres; `headers` aceita só `Referer`, `Origin` e `User-Agent`) → `202 { job_id }`. Conteúdo com DRM é recusado com mensagem clara |
+| `POST` | `/api/probe` | `{ url, cookies_netscape?, headers? }` → `{ title, thumbnail, duration, is_live, has_drm, formats[] (com format_id, ext, height, resolution, vcodec, acodec, filesize, tbr), audio_langs[], subtitles[] }` (cache de 60s) |
+| `POST` | `/api/downloads` | `{ url, quality: "best" \| "1080p" \| "720p" \| "480p" \| "audio" \| <format_id>, container?: "mp4" \| "mkv", audio_langs?, prefer_original_audio?, subtitles?, subtitle_langs?, throttle_rate?, cookies_netscape?, start_time?, end_time?, headers?, direct_media? }` (`format_id` do `/api/probe`, só `[a-zA-Z0-9_.-]`; idiomas como `pt`/`pt-BR`, até 10; `throttle_rate` em bytes/s, de 10.000 a 1.000.000.000; trecho em segundos, requer FFmpeg; `url` até 8192 caracteres; `headers` aceita só `Referer`, `Origin` e `User-Agent`) → `202 { job_id }`. Conteúdo com DRM é recusado com mensagem clara |
 | `GET` | `/api/downloads/{id}/events` | SSE com `{ status, percent, message, title?, filename?, error? }` até `completed`/`error` |
 | `GET` | `/api/downloads/{id}/file` | Entrega o arquivo e apaga os temporários do job |
 | `DELETE` | `/api/downloads/{id}` | Cancela o job e limpa os temporários |

@@ -6,6 +6,14 @@
 // Identificadores de vídeo do YouTube (11 caracteres alfanuméricos com hífens/underscores)
 const YOUTUBE_ID_REGEX = /^[a-zA-Z0-9_-]{11}$/;
 
+// Código de idioma aceito pelo backend (pt, en, pt-BR)
+const LANG_REGEX = /^[a-zA-Z]{2,3}(-[a-zA-Z0-9]{2,8})?$/;
+
+/** "pt, en; pt-BR" -> ["pt", "en", "pt-BR"]: descarta inválidos e repetidos, no máximo 10 (limite do backend). */
+export function parseLangs(text: string): string[] {
+  return [...new Set(text.split(/[\s,;]+/).filter((lang) => LANG_REGEX.test(lang)))].slice(0, 10);
+}
+
 // Códigos curtos (shortcodes) de posts/reels do Instagram
 const INSTAGRAM_CODE_REGEX = /^[a-zA-Z0-9_-]+$/;
 

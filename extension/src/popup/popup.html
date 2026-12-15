@@ -14,6 +14,22 @@
     </header>
 
     <form id="settings" hidden>
+      <fieldset class="prefs">
+        <legend>Preferências de download</legend>
+        <p class="hint">Salvas automaticamente. A qualidade escolhida no popup também fica salva como padrão.</p>
+        <label for="pref-container">Container de vídeo</label>
+        <select id="pref-container">
+          <option value="mp4">MP4</option>
+          <option value="mkv">MKV</option>
+        </select>
+        <label for="pref-audio-langs">Idiomas de áudio preferidos</label>
+        <input id="pref-audio-langs" type="text" placeholder="pt, en" autocomplete="off" />
+        <label class="check"><input id="pref-original-audio" type="checkbox" /> Priorizar áudio original</label>
+        <label class="check"><input id="pref-subtitles" type="checkbox" /> Incluir legendas (embutidas no vídeo)</label>
+        <label for="pref-subtitle-langs">Idiomas de legenda</label>
+        <input id="pref-subtitle-langs" type="text" placeholder="pt, pt-BR, en" autocomplete="off" />
+        <label class="check"><input id="pref-throttle-youtube" type="checkbox" /> Limitar velocidade no YouTube (2 MB/s)</label>
+      </fieldset>
       <label for="backend-url">URL do Backend local</label>
       <input id="backend-url" type="url" placeholder="http://127.0.0.1:8765" />
       <button type="submit" class="secondary">Salvar</button>
@@ -38,15 +54,18 @@
 
       <label for="quality">Qualidade / Formato</label>
       <select id="quality">
-        <option value="best">Melhor Qualidade</option>
+        <option value="best">Melhor Qualidade (best)</option>
+        <option value="1080p">1080p</option>
         <option value="720p">720p</option>
+        <option value="480p">480p</option>
         <option value="audio">Apenas Áudio (MP3)</option>
       </select>
+      <label id="audio-only-row" class="check" hidden><input id="audio-only-site" type="checkbox" /> Sempre baixar apenas áudio neste site</label>
 
       <fieldset class="segmented">
         <legend>Modo de download</legend>
         <label><input type="radio" name="mode" value="full" checked /> Completo</label>
-        <label><input type="radio" name="mode" value="clip" /> Trecho</label>
+        <label><input id="mode-clip" type="radio" name="mode" value="clip" /> Trecho</label>
       </fieldset>
 
       <div id="clip" class="clip" hidden>
@@ -75,6 +94,12 @@
       </div>
       <p id="status" aria-live="polite">Aguardando link para download...</p>
     </main>
+
+    <dialog id="details" aria-labelledby="details-title">
+      <h2 id="details-title">Detalhes</h2>
+      <dl id="details-list"></dl>
+      <button id="details-close" type="button" class="secondary">Fechar</button>
+    </dialog>
 
     <script type="module" src="./popup.ts"></script>
   </body>

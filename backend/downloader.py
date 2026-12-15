@@ -12,7 +12,7 @@ import tempfile
 import threading
 import urllib.error
 import urllib.request
-from typing import Any, Callable, Dict, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, urlencode, urlparse
 
 import yt_dlp
@@ -24,6 +24,7 @@ SPALLA_REFERER = "https://beyond.spalla.io/"
 DRM_MESSAGE = "Este vídeo é protegido por DRM e não pode ser baixado: o EscopetaLoad não contorna essa proteção."
 # yt-dlp: "This video is DRM protected", "... DRM protected and only images are available..."
 DRM_ERROR = re.compile(r"\bDRM\b")
+HEIGHTS = {"1080p": 1080, "720p": 720, "480p": 480}
 UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.IGNORECASE)
 
 
@@ -88,6 +89,7 @@ def summarize_info(info: Dict[str, Any]) -> Dict[str, Any]:
                 "vcodec": f.get("vcodec"),
                 "acodec": f.get("acodec"),
                 "filesize": f.get("filesize") or f.get("filesize_approx"),
+                "tbr": f.get("tbr"),
             }
             for f in formats
         ],
@@ -294,8 +296,17 @@ class VideoDownloader:
         progress_file: Optional[str] = None,
         headers: Optional[Dict[str, str]] = None,
         direct_media: bool = False,
+        container: str = "mp4",
+        audio_langs: Optional[List[str]] = None,
+        prefer_original_audio: bool = False,
+        subtitles: bool = False,
+        subtitle_langs: Optional[List[str]] = None,
+        throttle_rate: Optional[int] = None,
     ) -> Dict[str, Any]:
-        """Gera o dicionário de opções para o YoutubeDL."""
+        """
+        Gera o dicionário de opções para o YoutubeDL. `quality` é um preset ou um format_id do probe, que a API
+        já validou (sem operadores do seletor do yt-dlp).
+        """
         clip = start_time is not None or end_time is not None
         start = start_time if start_time is not None else 0.0
         end = end_time if end_time is not None else float("inf")
@@ -317,21 +328,46 @@ class VideoDownloader:
         if ffmpeg_bin:
             ydl_opts["ffmpeg_location"] = ffmpeg_bin
 
+        # Idiomas preferidos viram alternativas do seletor; o último "bestaudio" garante que nunca falha por idioma
+        audio = "/".join([f"bestaudio[language^={lang}]" for lang in audio_langs or []] + ["bestaudio"])
+        postprocessors: List[Dict[str, Any]] = []
         if quality == "audio":
-            ydl_opts["format"] = "bestaudio/best"
+            ydl_opts["format"] = f"{audio}/best"
             if ffmpeg_bin:
-                ydl_opts["postprocessors"] = [{
+                postprocessors.append({
                     "key": "FFmpegExtractAudio",
                     "preferredcodec": "mp3",
                     "preferredquality": "192",
-                }]
+                })
         else:
-            if quality == "720p":
-                ydl_opts["format"] = "bestvideo[height<=720]+bestaudio/best[height<=720]/best"
-            else:  # "best"
-                ydl_opts["format"] = "bestvideo+bestaudio/best"
+            plus = f"({audio})" if audio_langs else audio
+            if quality in HEIGHTS:
+                height = HEIGHTS[quality]
+                ydl_opts["format"] = f"bestvideo[height<={height}]+{plus}/best[height<={height}]/best"
+            elif quality == "best":
+                ydl_opts["format"] = f"bestvideo+{plus}/best"
+            else:
+                # format_id do probe: vídeo sem áudio (DASH do YouTube) ganha áudio; já muxado baixa direto
+                ydl_opts["format"] = f"{quality}+{plus}/{quality}"
             if ffmpeg_bin:
-                ydl_opts["merge_output_format"] = "mp4"
+                ydl_opts["merge_output_format"] = container
+                if container == "mkv":
+                    # Formato já muxado (sem merge) também sai em MKV: remux com -c copy, sem re-encode
+                    postprocessors.append({"key": "FFmpegVideoRemuxer", "preferedformat": "mkv"})
+                if subtitles:
+                    # Legenda só serve embutida (o job entrega um arquivo); idioma ausente só gera aviso no yt-dlp
+                    ydl_opts["writesubtitles"] = True
+                    ydl_opts["subtitleslangs"] = subtitle_langs or ["pt", "pt-BR", "en"]
+                    postprocessors.append({"key": "FFmpegEmbedSubtitle", "already_have_subtitle": False})
+        if postprocessors:
+            ydl_opts["postprocessors"] = postprocessors
+
+        if prefer_original_audio:
+            # "lang" ordena pela language_preference do extrator, que o YouTube usa para marcar a faixa original
+            ydl_opts["format_sort"] = ["lang"]
+
+        if throttle_rate:
+            ydl_opts["ratelimit"] = throttle_rate
 
         if cookiefile:
             ydl_opts["cookiefile"] = cookiefile
@@ -377,9 +413,11 @@ class VideoDownloader:
         end_time: Optional[float] = None,
         headers: Optional[Dict[str, str]] = None,
         direct_media: bool = False,
+        **options: Any,
     ) -> Dict[str, str]:
         """
         Executa o download do vídeo a partir da URL (inteiro ou só o trecho start_time..end_time, em segundos).
+        `options` são as preferências de container, áudio, legendas e throttle repassadas a _get_options.
         Retorna {"path", "title", "filename"} do arquivo final pós-processado.
         """
         self.clip = start_time is not None or end_time is not None
@@ -406,7 +444,7 @@ class VideoDownloader:
 
         try:
             opts = self._get_options(
-                quality, cookiefile, start_time, end_time, progress_file, headers, direct_media and not spalla
+                quality, cookiefile, start_time, end_time, progress_file, headers, direct_media and not spalla, **options
             )
             if watcher:
                 watcher.start()

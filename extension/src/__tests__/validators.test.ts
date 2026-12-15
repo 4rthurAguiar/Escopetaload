@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { isInstagramUrl, isValidUrl, isYoutubeUrl } from '../validators';
+import { isInstagramUrl, isValidUrl, isYoutubeUrl, parseLangs } from '../validators';
 
 // Mesmos casos de meu_video_downloader/tests/test_validators.py
 describe('validators', () => {
@@ -92,5 +92,12 @@ describe('validators', () => {
     expect(isValidUrl(42)).toBe(false);
     expect(isYoutubeUrl('https://youtube.com/watch?v=dQw4w9WgXcQ&v=dQw4w9WgXcQ')).toBe(false);
     expect(isYoutubeUrl('https://youtube.com/watch?v=&v=dQw4w9WgXcQ')).toBe(true);
+  });
+
+  it('parseLangs aceita só códigos de idioma que o backend aceita, sem repetir, até 10', () => {
+    expect(parseLangs(' pt, en;pt-BR  zh-Hant ')).toEqual(['pt', 'en', 'pt-BR', 'zh-Hant']);
+    expect(parseLangs('pt.*, all, e, en|pt, pt-, pt, ')).toEqual(['all', 'pt']);
+    expect(parseLangs('')).toEqual([]);
+    expect(parseLangs('aa ab ac ad ae af ag ah ai aj ak al')).toHaveLength(10);
   });
 });

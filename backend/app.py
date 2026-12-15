@@ -9,7 +9,7 @@ import math
 import re
 import time
 from contextlib import asynccontextmanager
-from typing import Any, Dict, Literal, Optional, Tuple
+from typing import Annotated, Any, Dict, List, Literal, Optional, Tuple
 
 import yt_dlp
 from fastapi import APIRouter, FastAPI, HTTPException
@@ -59,11 +59,24 @@ router = APIRouter(prefix="/api/downloads")
 
 # URLs assinadas de CDN (CloudFront, Akamai...) passam fácil de 2048 caracteres
 MAX_URL_LENGTH = 8192
+# Código de idioma (pt, en, pt-BR): sem os regex/vírgulas que o yt-dlp aceitaria em subtitleslangs
+Lang = Annotated[str, Field(pattern=r"^[a-zA-Z]{2,3}(-[a-zA-Z0-9]{2,8})?$")]
+# Campos repassados como estão ao VideoDownloader._get_options
+DOWNLOAD_OPTIONS = {"container", "audio_langs", "prefer_original_audio", "subtitles", "subtitle_langs", "throttle_rate"}
 
 
 class DownloadRequest(BaseModel):
     url: str = Field(max_length=MAX_URL_LENGTH)
-    quality: Literal["best", "720p", "audio"] = "best"
+    # "best", "1080p", "720p", "480p", "audio" ou um format_id do /api/probe: só caracteres de id, nunca
+    # operadores do seletor do yt-dlp (+ / [ ] ( ) , * ? etc.)
+    quality: str = Field("best", pattern=r"^[a-zA-Z0-9_.-]{1,64}$")
+    container: Literal["mp4", "mkv"] = "mp4"
+    audio_langs: Optional[List[Lang]] = Field(None, max_length=10)
+    prefer_original_audio: bool = False
+    subtitles: bool = False
+    subtitle_langs: Optional[List[Lang]] = Field(None, max_length=10)
+    # bytes/s (ratelimit do yt-dlp)
+    throttle_rate: Optional[int] = Field(None, ge=10_000, le=1_000_000_000)
     cookies_netscape: Optional[str] = Field(None, max_length=1_000_000)
     # Trecho em segundos; ambos None = download completo
     start_time: Optional[float] = None
@@ -138,7 +151,8 @@ def create_download(req: DownloadRequest):
         raise HTTPException(400, "O tempo final deve ser maior que o tempo inicial.")
     if (start is not None or end is not None) and not get_ffmpeg_path():
         raise HTTPException(400, "Recorte de trecho requer FFmpeg instalado.")
-    return {"job_id": jobs.create(url, req.quality, req.cookies_netscape, start, end, headers, req.direct_media).id}
+    options = req.model_dump(include=DOWNLOAD_OPTIONS)
+    return {"job_id": jobs.create(url, req.quality, req.cookies_netscape, start, end, headers, req.direct_media, options).id}
 
 
 @app.post("/api/probe")

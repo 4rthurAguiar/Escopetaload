@@ -17,7 +17,7 @@ VALID_URL = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
 
 
 def fake_download(self, url, quality="best", cookies_netscape=None, start_time=None, end_time=None, headers=None,
-                  direct_media=False):
+                  direct_media=False, **options):
     """Substitui o yt-dlp: reporta progresso e grava um arquivo no diretório do job."""
     self.progress_callback(50.0, "Baixando [MP4]: 50.0%")
     path = os.path.join(self.output_dir, "Teste [dQw4w9WgXcQ].mp4")
@@ -53,7 +53,34 @@ class TestApi(unittest.TestCase):
     def test_rejects_invalid_url_and_quality(self):
         for url in ("http://127.0.0.1:8765/api/health", "file:///etc/passwd", "texto aleatorio"):
             self.assertEqual(self.client.post("/api/downloads", json={"url": url}).status_code, 400, url)
-        self.assertEqual(self.client.post("/api/downloads", json={"url": VALID_URL, "quality": "4k"}).status_code, 422)
+        # format_id só com caracteres de id: operadores do seletor do yt-dlp não passam
+        for quality in ("4k!", "best+worst", "bv*", "18/22", "b[height<=1080]", "(18)", "a,b", "", "x" * 65, "18\n"):
+            resp = self.client.post("/api/downloads", json={"url": VALID_URL, "quality": quality})
+            self.assertEqual(resp.status_code, 422, quality)
+
+    def test_quality_presets_and_format_id_reach_the_job(self):
+        seen = []
+        with patch.object(jobs, "create", lambda *a: seen.append(a) or jobs.Job(id="x", dir="")):
+            for quality in ("best", "1080p", "720p", "480p", "audio", "hls-1080p", "137", "dash_video.v1"):
+                resp = self.client.post("/api/downloads", json={"url": VALID_URL, "quality": quality})
+                self.assertEqual(resp.status_code, 202, quality)
+        self.assertEqual([a[1] for a in seen], ["best", "1080p", "720p", "480p", "audio", "hls-1080p", "137", "dash_video.v1"])
+
+    def test_phase2_options_are_validated_and_forwarded(self):
+        seen = []
+        defaults = {"container": "mp4", "audio_langs": None, "prefer_original_audio": False, "subtitles": False,
+                    "subtitle_langs": None, "throttle_rate": None}
+        options = {"container": "mkv", "audio_langs": ["pt", "en", "pt-BR"], "prefer_original_audio": True,
+                   "subtitles": True, "subtitle_langs": ["pt", "en-US"], "throttle_rate": 2_000_000}
+        with patch.object(jobs, "create", lambda *a: seen.append(a) or jobs.Job(id="x", dir="")):
+            self.assertEqual(self.client.post("/api/downloads", json={"url": VALID_URL}).status_code, 202)
+            self.assertEqual(self.client.post("/api/downloads", json={"url": VALID_URL, **options}).status_code, 202)
+            for bad in ({"container": "avi"}, {"audio_langs": ["pt.*"]}, {"audio_langs": ["pt,en"]},
+                        {"audio_langs": ["p"]}, {"subtitle_langs": ["pt-"]}, {"audio_langs": ["en"] * 11},
+                        {"subtitle_langs": ["en"] * 11}, {"subtitle_langs": ["en|pt"]}, {"throttle_rate": 9_999},
+                        {"throttle_rate": 1_000_000_001}):
+                self.assertEqual(self.client.post("/api/downloads", json={"url": VALID_URL, **bad}).status_code, 422, bad)
+        self.assertEqual([a[7] for a in seen], [defaults, options])
 
     @patch.object(app_module, "get_ffmpeg_path", return_value="/usr/bin/ffmpeg")
     def test_clip_range_validation(self, _):
@@ -116,7 +143,7 @@ class TestApi(unittest.TestCase):
         started, release = threading.Event(), threading.Event()
 
         def slow_download(self, url, quality="best", cookies_netscape=None, start_time=None, end_time=None, headers=None,
-                          direct_media=False):
+                          direct_media=False, **options):
             started.set()
             release.wait(5)
             self.progress_callback(10.0, "Baixando")  # dispara Cancelled
@@ -188,7 +215,7 @@ class TestApi(unittest.TestCase):
 
     @patch.object(jobs.VideoDownloader, "download", autospec=True)
     def test_headers_reach_the_downloader(self, download):
-        download.side_effect = lambda self, *a: fake_download(self, *a)
+        download.side_effect = lambda self, *a, **kw: fake_download(self, *a, **kw)
         job_id = self.client.post("/api/downloads", json={"url": VALID_URL, "headers": {"Origin": "https://site.com"}}).json()["job_id"]
         self.assertEqual(read_events(self.client, job_id)[-1]["status"], "completed")
         self.assertEqual(download.call_args.args[-2:], ({"Origin": "https://site.com"}, False))

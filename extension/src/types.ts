@@ -1,6 +1,9 @@
 /** Contratos compartilhados entre popup, service worker e backend. */
 
-export type Quality = 'best' | '720p' | 'audio';
+/** Preset ou um format_id devolvido pelo /api/probe. */
+export type Quality = 'best' | '1080p' | '720p' | '480p' | 'audio' | (string & {});
+
+export const PRESETS: string[] = ['best', '1080p', '720p', '480p', 'audio'];
 
 export type JobStatus = 'queued' | 'downloading' | 'processing' | 'completed' | 'error';
 
@@ -31,6 +34,14 @@ export interface StartMessage {
   headers?: Record<string, string>;
   /** URL de stream do sniffer (não de página): o backend usa só o extrator genérico do yt-dlp. */
   directMedia?: boolean;
+  /** Preferências salvas; ausentes = padrão do backend (mp4, sem legendas, sem limite). */
+  container?: 'mp4' | 'mkv';
+  audioLangs?: string[];
+  preferOriginalAudio?: boolean;
+  subtitles?: boolean;
+  subtitleLangs?: string[];
+  /** Limite em bytes/s (o popup só manda para URLs do YouTube). */
+  throttleRate?: number;
 }
 
 /** Mídia capturada pelo sniffer numa aba (chrome.storage.session, chave "media_<tabId>"). */
@@ -42,12 +53,26 @@ export interface MediaItem {
 }
 
 /** Resposta de POST /api/probe (só os campos que o popup usa). */
+export interface ProbeFormat {
+  format_id?: string;
+  ext?: string;
+  height?: number;
+  resolution?: string;
+  vcodec?: string;
+  acodec?: string;
+  filesize?: number;
+  tbr?: number;
+}
+
 export interface ProbeResult {
   title?: string;
+  thumbnail?: string;
   duration?: number;
   is_live: boolean;
   has_drm: boolean;
-  formats: unknown[];
+  formats: ProbeFormat[];
+  audio_langs?: string[];
+  subtitles?: string[];
 }
 
 export const TERMINAL: JobStatus[] = ['completed', 'error'];

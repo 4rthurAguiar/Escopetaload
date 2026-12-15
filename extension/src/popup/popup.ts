@@ -1,18 +1,34 @@
 import { getCookiesNetscape } from '../cookies';
 import { getMedia, sameMedia } from '../sniffer';
 import { formatTime, parseTime, validateRange } from '../time';
-import { isInstagramUrl, isValidUrl, isYoutubeUrl } from '../validators';
+import { isInstagramUrl, isValidUrl, isYoutubeUrl, parseLangs } from '../validators';
 import {
   DEFAULT_BACKEND_URL,
+  PRESETS,
   TERMINAL,
   getBackendUrl,
   type JobState,
+  type ProbeFormat,
   type ProbeResult,
   type Quality,
   type StartMessage,
 } from '../types';
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
+
+/** document.createElement com propriedades e filhos; textContent nunca interpreta HTML vindo da rede. */
+function el<K extends keyof HTMLElementTagNameMap>(
+  tag: K, props: Partial<HTMLElementTagNameMap[K]> = {}, ...children: (Node | string)[]
+): HTMLElementTagNameMap[K] {
+  const node = Object.assign(document.createElement(tag), props);
+  node.append(...children);
+  return node;
+}
+
+const YOUTUBE_THROTTLE = 2_000_000; // bytes/s
+const EXT_TAG: Record<string, string> = { m3u8: 'HLS', mpd: 'DASH', spalla: 'Spalla', m4a: 'Áudio', mpeg: 'Áudio' };
+const mb = (bytes: number) => `${(bytes / 1048576).toFixed(1)} MB`;
+const hostname = (url: string) => (url ? new URL(url).hostname : '');
 
 const urlInput = $<HTMLInputElement>('url');
 const platform = $('platform');
@@ -33,11 +49,21 @@ const clipEnd = $<HTMLInputElement>('clip-end');
 const clipFfmpeg = $('clip-ffmpeg');
 const clipUnsupported = $('clip-unsupported');
 const clipFeedback = $('clip-feedback');
-const isClip = () => document.querySelector<HTMLInputElement>('input[name="mode"]:checked')?.value === 'clip';
+const modeClip = $<HTMLInputElement>('mode-clip');
+const isClip = () => modeClip.checked;
 const mediaList = $('media-list');
 const probeStatus = $('probe-status');
 const drm = $('drm');
 const redetect = $<HTMLButtonElement>('redetect');
+const details = $<HTMLDialogElement>('details');
+const prefContainer = $<HTMLSelectElement>('pref-container');
+const prefAudioLangs = $<HTMLInputElement>('pref-audio-langs');
+const prefOriginalAudio = $<HTMLInputElement>('pref-original-audio');
+const prefSubtitles = $<HTMLInputElement>('pref-subtitles');
+const prefSubtitleLangs = $<HTMLInputElement>('pref-subtitle-langs');
+const prefThrottle = $<HTMLInputElement>('pref-throttle-youtube');
+const audioOnlyRow = $('audio-only-row');
+const audioOnlySite = $<HTMLInputElement>('audio-only-site');
 
 let tabId: number | undefined;
 let pageUrl = '';
@@ -47,29 +73,100 @@ let selectedDirectMedia = false; // URL escolhida é um stream do sniffer (não 
 let probeSeq = 0; // só a análise mais recente pode atualizar a tela
 let streamDrm = false; // stream .m3u8/.mpd escolhido no sniffer tem DRM
 let jobDrm = false; // download terminou recusado por DRM
+let savedQuality: Quality = 'best'; // qualidade padrão salva (só presets, nunca format_id)
+let audioOnlySites: string[] = [];
 
 function showDrm(): void {
   drm.hidden = !(probe?.has_drm || streamDrm || jobDrm);
 }
 
-/** Lista a página (se o yt-dlp achou formatos) e as mídias que o sniffer capturou nesta aba. */
+interface Choice {
+  title: string;
+  url: string;
+  meta: string;
+  tags: string[];
+  details: [string, string][];
+  thumbnail?: string;
+  ext?: string;
+  headers?: Record<string, string>;
+}
+
+function describeFormat(f: ProbeFormat): string {
+  return [
+    f.resolution ?? (f.height ? `${f.height}p` : ''),
+    f.ext,
+    `${f.vcodec ?? '?'}/${f.acodec ?? '?'}`,
+    f.tbr ? `${Math.round(f.tbr)} kbps` : '',
+    f.filesize ? mb(f.filesize) : '',
+  ].filter(Boolean).join(' · ');
+}
+
+function showDetails(choice: Choice): void {
+  $('details-title').textContent = choice.title;
+  $('details-list').replaceChildren(...choice.details.flatMap(([term, value]) => [el('dt', { textContent: term }), el('dd', { textContent: value })]));
+  details.showModal();
+}
+
+async function copyUrl(url: string, btn: HTMLButtonElement): Promise<void> {
+  try {
+    await navigator.clipboard.writeText(url);
+    btn.textContent = 'Copiado!';
+  } catch {
+    btn.textContent = 'Falhou';
+  }
+  setTimeout(() => (btn.textContent = 'Copiar'), 1500);
+}
+
+/** Variantes reais da página no seletor de qualidade: uma por resolução/extensão. */
+function renderFormats(): void {
+  quality.querySelector('optgroup')?.remove();
+  const best = new Map<string, ProbeFormat>();
+  // O yt-dlp lista do pior para o melhor: o último de cada resolução/ext é o de maior bitrate
+  for (const f of probe?.formats ?? []) if (f.format_id && f.height && f.vcodec !== 'none') best.set(`${f.height}-${f.ext}`, f);
+  if (best.size) {
+    const options = [...best.values()]
+      .sort((a, b) => b.height! - a.height!)
+      .map((f) => el('option', { value: f.format_id!, textContent: `${f.height}p · ${f.ext} (${f.format_id})` }));
+    quality.append(el('optgroup', { label: 'Formatos detectados' }, ...options));
+  }
+  if (!quality.value) quality.value = savedQuality; // o format_id escolhido sumiu na nova análise
+}
+
+/** Cards da página (se o yt-dlp achou formatos) e das mídias que o sniffer capturou nesta aba. */
 async function renderMedia(): Promise<void> {
-  const choices: { label: string; url: string; ext?: string; headers?: Record<string, string> }[] = [];
-  if (probe?.formats.length) {
-    const duration = probe.duration ? ` (${formatTime(probe.duration)})` : '';
-    choices.push({ label: `Página: ${probe.title ?? pageUrl}${duration}${probe.is_live ? ' · AO VIVO' : ''}`, url: pageUrl });
+  const choices: Choice[] = [];
+  const page = probe;
+  if (page?.formats.length) {
+    const top = Math.max(0, ...page.formats.map((f) => f.height ?? 0));
+    choices.push({
+      title: page.title ?? hostname(pageUrl),
+      url: pageUrl,
+      meta: page.duration ? formatTime(page.duration) : '',
+      tags: [top ? `${top}p` : '', page.is_live ? 'AO VIVO' : ''].filter(Boolean),
+      thumbnail: page.thumbnail?.startsWith('https://') ? page.thumbnail : undefined,
+      details: [
+        ['Duração', page.duration ? formatTime(page.duration) : '—'],
+        ['Idiomas de áudio', page.audio_langs?.join(', ') || '—'],
+        ['Legendas', page.subtitles?.join(', ') || '—'],
+        ...page.formats.map((f): [string, string] => [f.format_id ?? '?', describeFormat(f)]),
+        ['URL', pageUrl],
+      ],
+    });
   }
   for (const m of tabId === undefined ? [] : await getMedia(tabId)) {
-    const size = m.size ? ` · ${(m.size / 1048576).toFixed(1)} MB` : '';
-    choices.push({ label: `${m.ext.toUpperCase()}${size} · ${new URL(m.url).hostname}`, url: m.url, ext: m.ext, headers: m.headers });
+    choices.push({
+      title: hostname(m.url),
+      url: m.url,
+      meta: m.size ? mb(m.size) : '',
+      tags: [EXT_TAG[m.ext] ?? m.ext.toUpperCase()],
+      ext: m.ext,
+      headers: m.headers,
+      details: [['Tipo', m.ext.toUpperCase()], ['Tamanho', m.size ? mb(m.size) : '—'], ...Object.entries(m.headers), ['URL', m.url]],
+    });
   }
   mediaList.replaceChildren(
     ...choices.map((choice) => {
-      const label = document.createElement('label');
-      const input = document.createElement('input');
-      input.type = 'radio';
-      input.name = 'media';
-      input.checked = sameMedia(choice.url, urlInput.value.trim());
+      const input = el('input', { type: 'radio', name: 'media', checked: sameMedia(choice.url, urlInput.value.trim()) });
       const select = () => {
         urlInput.value = choice.url;
         selectedHeaders = choice.headers;
@@ -77,14 +174,43 @@ async function renderMedia(): Promise<void> {
       };
       // Já marcada (aba aberta direto no .m3u8, token renovado): URL, headers e tipo seguem a mídia capturada
       if (input.checked) select();
-      input.addEventListener('change', () => {
+      const choose = () => {
+        input.checked = true;
         select();
         updatePlatform();
+        streamDrm = false; // o aviso era do item anterior
+        showDrm();
         if (choice.ext === 'm3u8' || choice.ext === 'mpd') void checkStreamDrm(choice.url, choice.headers);
-      });
-      label.title = choice.url;
-      label.append(input, ` ${choice.label}`);
-      return label;
+      };
+      input.addEventListener('change', choose);
+
+      const thumbs = choice.thumbnail ? [el('img', { src: choice.thumbnail, alt: '', loading: 'lazy' })] : [];
+      thumbs.forEach((img) => img.addEventListener('error', () => (img.hidden = true)));
+      const info = el('span', { className: 'card-info' },
+        el('span', { className: 'card-title', textContent: choice.title }),
+        el('span', { className: 'card-meta' }, ...(choice.meta ? [choice.meta] : []),
+          ...choice.tags.map((tag) => el('span', { className: 'tag', textContent: tag }))),
+      );
+      const action = (text: string, run: (btn: HTMLButtonElement) => void) => {
+        const btn = el('button', { type: 'button', className: 'chip', textContent: text, ariaLabel: `${text}: ${choice.title}` });
+        btn.addEventListener('click', () => run(btn));
+        return btn;
+      };
+      return el('div', { className: 'card' },
+        el('label', { className: 'card-main', title: choice.url }, input, ...thumbs, info),
+        el('div', { className: 'card-actions' },
+          action('Baixar', () => (choose(), startDownload())),
+          action('Áudio', () => (choose(), startDownload('audio'))),
+          action('Recortar', () => {
+            choose();
+            modeClip.checked = true;
+            clip.hidden = false;
+            clipStart.focus();
+          }),
+          action('Copiar', (btn) => void copyUrl(choice.url, btn)),
+          action('Detalhes', () => showDetails(choice)),
+        ),
+      );
     }),
   );
   showDrm();
@@ -125,6 +251,7 @@ async function runProbe(): Promise<void> {
   const result = await fetchProbe(pageUrl); // null: o sniffer ainda pode ter achado algo
   if (seq !== probeSeq) return;
   probe = result;
+  renderFormats();
   await renderMedia();
 }
 
@@ -171,9 +298,20 @@ async function init(): Promise<void> {
   backendUrlInput.value = await getBackendUrl();
   void checkHealth();
 
-  const prefs = await chrome.storage.local.get(['quality', 'useCookies']);
-  quality.value = (prefs.quality as Quality) || 'best';
+  const prefs = await chrome.storage.local.get([
+    'quality', 'useCookies', 'container', 'audioLangs', 'preferOriginalAudio', 'subtitles', 'subtitleLangs',
+    'throttleYoutube', 'audioOnlySites',
+  ]);
+  savedQuality = PRESETS.includes(prefs.quality as string) ? (prefs.quality as Quality) : 'best';
+  quality.value = savedQuality;
   useCookies.checked = !!prefs.useCookies && (await chrome.permissions.contains({ permissions: ['cookies'] }));
+  prefContainer.value = prefs.container === 'mkv' ? 'mkv' : 'mp4';
+  prefAudioLangs.value = ((prefs.audioLangs as string[] | undefined) ?? []).join(', ');
+  prefOriginalAudio.checked = !!prefs.preferOriginalAudio;
+  prefSubtitles.checked = !!prefs.subtitles;
+  prefSubtitleLangs.value = ((prefs.subtitleLangs as string[] | undefined) ?? []).join(', ');
+  prefThrottle.checked = !!prefs.throttleYoutube;
+  audioOnlySites = (prefs.audioOnlySites as string[] | undefined) ?? [];
 
   const { job } = (await chrome.storage.session.get('job')) as { job?: JobState };
   if (job) render(job);
@@ -181,6 +319,9 @@ async function init(): Promise<void> {
   tabId = tab?.id;
   pageUrl = tab?.url && isValidUrl(tab.url) ? tab.url : '';
   if (pageUrl && (!job || TERMINAL.includes(job.status))) urlInput.value = pageUrl;
+  audioOnlyRow.hidden = !pageUrl;
+  audioOnlySite.checked = !!pageUrl && audioOnlySites.includes(hostname(pageUrl));
+  if (audioOnlySite.checked) quality.value = 'audio';
   updatePlatform();
   if (pageUrl) void runProbe();
   else {
@@ -248,7 +389,33 @@ clip.querySelectorAll<HTMLButtonElement>('button[data-target]').forEach((btn) =>
   btn.addEventListener('click', () => void useVideoTime($<HTMLInputElement>(btn.dataset.target!))),
 );
 
-quality.addEventListener('change', () => void chrome.storage.local.set({ quality: quality.value }));
+quality.addEventListener('change', () => {
+  // format_id só vale para esta página: não vira padrão
+  if (!PRESETS.includes(quality.value)) return;
+  savedQuality = quality.value;
+  void chrome.storage.local.set({ quality: quality.value });
+});
+
+audioOnlySite.addEventListener('change', () => {
+  const host = hostname(pageUrl);
+  audioOnlySites = audioOnlySites.filter((site) => site !== host).concat(audioOnlySite.checked ? [host] : []);
+  quality.value = audioOnlySite.checked ? 'audio' : savedQuality;
+  void chrome.storage.local.set({ audioOnlySites });
+});
+
+prefContainer.addEventListener('change', () => void chrome.storage.local.set({ container: prefContainer.value }));
+for (const [input, key] of [[prefAudioLangs, 'audioLangs'], [prefSubtitleLangs, 'subtitleLangs']] as const) {
+  input.addEventListener('change', () => {
+    const langs = parseLangs(input.value);
+    input.value = langs.join(', '); // mostra o que foi entendido (inválidos somem)
+    void chrome.storage.local.set({ [key]: langs });
+  });
+}
+for (const [input, key] of [[prefOriginalAudio, 'preferOriginalAudio'], [prefSubtitles, 'subtitles'], [prefThrottle, 'throttleYoutube']] as const) {
+  input.addEventListener('change', () => void chrome.storage.local.set({ [key]: input.checked }));
+}
+
+$('details-close').addEventListener('click', () => details.close());
 
 useCookies.addEventListener('change', async () => {
   // permissions.request precisa ser a primeira chamada do gesto do usuário (sem await antes)
@@ -258,7 +425,9 @@ useCookies.addEventListener('change', async () => {
   await chrome.storage.local.set({ useCookies: useCookies.checked });
 });
 
-downloadBtn.addEventListener('click', () => {
+/** Baixa a URL do campo com a qualidade escolhida (ou `override`) e as preferências salvas. */
+function startDownload(override?: Quality): void {
+  if (downloadBtn.disabled) return; // já há um download em andamento
   const url = urlInput.value.trim();
   if (!isValidUrl(url)) {
     render({ status: 'error', percent: 0, message: '', error: 'URL inválida! Insira um link http(s) de um site público.' });
@@ -275,18 +444,28 @@ downloadBtn.addEventListener('click', () => {
     return;
   }
   render({ status: 'queued', percent: 0, message: 'Preparando download...' });
+  // format_id veio da análise da página: outra mídia usa a qualidade padrão
+  const chosen = PRESETS.includes(quality.value) || sameMedia(url, pageUrl) ? quality.value : savedQuality;
   const msg: StartMessage = {
     type: 'start',
     url,
-    quality: quality.value as Quality,
+    quality: override ?? chosen,
     useCookies: useCookies.checked,
     startTime: range?.startTime,
     endTime: range?.endTime,
     headers: selectedHeaders,
     directMedia: selectedDirectMedia,
+    container: prefContainer.value === 'mkv' ? 'mkv' : 'mp4',
+    audioLangs: parseLangs(prefAudioLangs.value),
+    preferOriginalAudio: prefOriginalAudio.checked,
+    subtitles: prefSubtitles.checked,
+    subtitleLangs: parseLangs(prefSubtitleLangs.value),
+    throttleRate: prefThrottle.checked && isYoutubeUrl(url) ? YOUTUBE_THROTTLE : undefined,
   };
   void chrome.runtime.sendMessage(msg);
-});
+}
+
+downloadBtn.addEventListener('click', () => startDownload());
 
 settingsToggle.addEventListener('click', () => {
   settingsForm.hidden = !settingsForm.hidden;

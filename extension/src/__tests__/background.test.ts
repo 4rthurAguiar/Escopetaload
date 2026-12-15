@@ -82,6 +82,30 @@ describe('background: proteção do recorte', () => {
     expect(JSON.parse(init.body)).toEqual({ url: clipMsg.url, quality: 'best', start_time: 5, end_time: 12 });
   });
 
+  it('repassa as preferências da Fase 2 e omite as que estão no padrão', async () => {
+    fetchMock.mockResolvedValue(new Response('{"detail":"parou aqui"}', { status: 400 }));
+    const base: StartMessage = { type: 'start', url: clipMsg.url, quality: '1080p', useCookies: false };
+    listener({
+      ...base, container: 'mkv', audioLangs: ['pt', 'en'], preferOriginalAudio: true, subtitles: true,
+      subtitleLangs: ['pt-BR'], throttleRate: 2_000_000,
+    });
+    await settle();
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({
+      url: clipMsg.url, quality: '1080p', container: 'mkv', audio_langs: ['pt', 'en'], prefer_original_audio: true,
+      subtitles: true, subtitle_langs: ['pt-BR'], throttle_rate: 2_000_000,
+    });
+
+    state = undefined;
+    fetchMock.mockResolvedValue(new Response('{"detail":"parou aqui"}', { status: 400 }));
+    listener({
+      ...base, quality: '137', container: 'mp4', audioLangs: [], preferOriginalAudio: false, subtitles: false,
+      subtitleLangs: ['en'], throttleRate: undefined,
+    });
+    await settle();
+    // legendas desligadas não mandam idiomas de legenda
+    expect(JSON.parse(fetchMock.mock.calls[1][1].body)).toEqual({ url: clipMsg.url, quality: '137' });
+  });
+
   it('download completo não consulta o health', async () => {
     fetchMock.mockResolvedValueOnce(new Response('{"detail":"parou aqui"}', { status: 400 }));
     listener({ ...clipMsg, startTime: undefined, endTime: undefined });

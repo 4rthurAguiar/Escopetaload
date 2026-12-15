@@ -56,10 +56,11 @@ def create(
     end_time: Optional[float] = None,
     headers: Optional[Dict[str, str]] = None,
     direct_media: bool = False,
+    options: Optional[Dict[str, Any]] = None,
 ) -> Job:
     job = Job(id=uuid.uuid4().hex, dir=tempfile.mkdtemp(prefix="escopetaload-"))
     jobs[job.id] = job
-    args = (job, url, quality, cookies_netscape, start_time, end_time, headers, direct_media)
+    args = (job, url, quality, cookies_netscape, start_time, end_time, headers, direct_media, options or {})
     threading.Thread(target=_run, args=args, daemon=True).start()
     return job
 
@@ -73,6 +74,7 @@ def _run(
     end_time: Optional[float],
     headers: Optional[Dict[str, str]],
     direct_media: bool,
+    options: Dict[str, Any],
 ) -> None:
     def on_progress(percent: float, text: str) -> None:
         if job.cancelled:
@@ -82,7 +84,7 @@ def _run(
 
     try:
         result = VideoDownloader(job.dir, on_progress).download(
-            url, quality, cookies_netscape, start_time, end_time, headers, direct_media
+            url, quality, cookies_netscape, start_time, end_time, headers, direct_media, **options
         )
         job.path, job.title, job.filename = result["path"], result["title"], result["filename"]
         job.percent, job.message = 100.0, f"Concluído: {job.title}"

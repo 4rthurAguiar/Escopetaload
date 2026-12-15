@@ -59,7 +59,7 @@ class TestVideoDownloader(unittest.TestCase):
 
     def test_noplaylist_option_is_always_true(self):
         dl = VideoDownloader(output_dir="out")
-        for quality in ("best", "720p", "audio"):
+        for quality in ("best", "1080p", "720p", "480p", "audio", "137"):
             self.assertTrue(dl._get_options(quality)["noplaylist"], quality)
 
     @patch("downloader.get_ffmpeg_path", return_value="/usr/bin/ffmpeg")
@@ -80,11 +80,107 @@ class TestVideoDownloader(unittest.TestCase):
         self.assertEqual(audio["ffmpeg_location"], "/usr/bin/ffmpeg")
         self.assertNotIn("cookiefile", audio)
 
+    @patch("downloader.get_ffmpeg_path", return_value="/usr/bin/ffmpeg")
+    def test_resolution_presets_and_format_id(self, _):
+        dl = VideoDownloader(output_dir="out")
+        self.assertEqual(dl._get_options("1080p")["format"], "bestvideo[height<=1080]+bestaudio/best[height<=1080]/best")
+        self.assertEqual(dl._get_options("480p")["format"], "bestvideo[height<=480]+bestaudio/best[height<=480]/best")
+        self.assertEqual(dl._get_options("137")["format"], "137+bestaudio/137")
+        self.assertEqual(dl._get_options("hls-1080p")["merge_output_format"], "mp4")
+
+    @patch("downloader.get_ffmpeg_path", return_value="/usr/bin/ffmpeg")
+    def test_container_mp4_and_mkv(self, _):
+        dl = VideoDownloader(output_dir="out")
+        mp4 = dl._get_options("best")
+        self.assertEqual(mp4["merge_output_format"], "mp4")
+        self.assertNotIn("postprocessors", mp4)
+        mkv = dl._get_options("720p", container="mkv")
+        self.assertEqual(mkv["merge_output_format"], "mkv")
+        # remux sem re-encode para formatos já muxados
+        self.assertEqual(mkv["postprocessors"], [{"key": "FFmpegVideoRemuxer", "preferedformat": "mkv"}])
+        audio = dl._get_options("audio", container="mkv")
+        self.assertNotIn("merge_output_format", audio)
+        self.assertEqual([p["key"] for p in audio["postprocessors"]], ["FFmpegExtractAudio"])
+
+    @patch("downloader.get_ffmpeg_path", return_value="/usr/bin/ffmpeg")
+    def test_audio_langs_and_original_audio(self, _):
+        dl = VideoDownloader(output_dir="out")
+        self.assertNotIn("format_sort", dl._get_options("best"))
+        opts = dl._get_options("best", audio_langs=["pt", "en"], prefer_original_audio=True)
+        self.assertEqual(opts["format"], "bestvideo+(bestaudio[language^=pt]/bestaudio[language^=en]/bestaudio)/best")
+        self.assertEqual(opts["format_sort"], ["lang"])
+        self.assertEqual(dl._get_options("audio", audio_langs=["pt-BR"])["format"],
+                         "bestaudio[language^=pt-BR]/bestaudio/best")
+        self.assertEqual(dl._get_options("137", audio_langs=["en"])["format"],
+                         "137+(bestaudio[language^=en]/bestaudio)/137")
+
+        # yt-dlp de verdade: idioma preferido quando existe, melhor áudio quando não, sem nunca falhar
+        import yt_dlp
+        formats = [
+            {"format_id": "v", "height": 1080, "vcodec": "avc1", "acodec": "none", "ext": "mp4", "url": "x"},
+            {"format_id": "a-en", "vcodec": "none", "acodec": "mp4a", "language": "en", "ext": "m4a", "url": "x"},
+            {"format_id": "a-pt", "vcodec": "none", "acodec": "mp4a", "language": "pt-BR", "ext": "m4a", "url": "x"},
+            {"format_id": "18", "height": 360, "vcodec": "avc1", "acodec": "mp4a", "ext": "mp4", "url": "x"},
+        ]
+
+        def pick(**kw):
+            with yt_dlp.YoutubeDL({"quiet": True}) as ydl:
+                selector = ydl.build_format_selector(dl._get_options(kw.pop("quality", "best"), **kw)["format"])
+                return [f["format_id"] for f in selector({"formats": formats, "incomplete_formats": False})]
+
+        self.assertEqual(pick(audio_langs=["en"]), ["v+a-en"])
+        self.assertEqual(pick(audio_langs=["pt"]), ["v+a-pt"])
+        self.assertEqual(len(pick(audio_langs=["fr"])), 1)  # sem faixa em francês: cai no melhor áudio
+        self.assertEqual(pick(quality="18", audio_langs=["en"]), ["18"])  # já muxado: baixa direto
+        self.assertTrue(pick(quality="v")[0].startswith("v+a-"))  # video-only ganha áudio
+
+    @patch("downloader.get_ffmpeg_path", return_value="/usr/bin/ffmpeg")
+    def test_subtitles_and_throttle(self, _):
+        dl = VideoDownloader(output_dir="out")
+        plain = dl._get_options("best")
+        for key in ("writesubtitles", "subtitleslangs", "ratelimit"):
+            self.assertNotIn(key, plain)
+        opts = dl._get_options("best", subtitles=True, throttle_rate=2_000_000)
+        self.assertIs(opts["writesubtitles"], True)
+        self.assertEqual(opts["subtitleslangs"], ["pt", "pt-BR", "en"])
+        self.assertEqual(opts["postprocessors"], [{"key": "FFmpegEmbedSubtitle", "already_have_subtitle": False}])
+        self.assertEqual(opts["ratelimit"], 2_000_000)
+        both = dl._get_options("best", container="mkv", subtitles=True, subtitle_langs=["en"])
+        self.assertEqual(both["subtitleslangs"], ["en"])
+        self.assertEqual([p["key"] for p in both["postprocessors"]], ["FFmpegVideoRemuxer", "FFmpegEmbedSubtitle"])
+        # Áudio (MP3) não leva legenda; throttle vale para qualquer qualidade
+        audio = dl._get_options("audio", subtitles=True, throttle_rate=50_000)
+        self.assertNotIn("writesubtitles", audio)
+        self.assertEqual(audio["ratelimit"], 50_000)
+        with patch("downloader.get_ffmpeg_path", return_value=None):
+            self.assertNotIn("writesubtitles", dl._get_options("best", subtitles=True))
+
+    @patch("yt_dlp.YoutubeDL")
+    @patch("downloader.get_ffmpeg_path", return_value="/usr/bin/ffmpeg")
+    def test_download_forwards_options_and_keeps_clip_and_direct_media(self, _, mock_ydl_class):
+        seen = {}
+        fake_ydl(mock_ydl_class, info={"title": "x", "requested_downloads": []}, seen=seen)
+        with self.assertRaises(RuntimeError):
+            VideoDownloader("out", lambda p, t: None).download(
+                "https://cdn.s.com/v.m3u8", "720p", None, 5, 12, {"Referer": "https://s.com/"}, True,
+                container="mkv", audio_langs=["pt"], subtitles=True, throttle_rate=100_000)
+        opts = seen["opts"]
+        self.assertEqual(opts["format"], "bestvideo[height<=720]+(bestaudio[language^=pt]/bestaudio)/best[height<=720]/best")
+        self.assertEqual((opts["merge_output_format"], opts["ratelimit"]), ("mkv", 100_000))
+        self.assertEqual(opts["allowed_extractors"], ["generic"])
+        self.assertIn("download_ranges", opts)
+        self.assertEqual(opts["http_headers"], {"Referer": "https://s.com/"})
+        # DRM continua recusado com as opções novas
+        fake_ydl(mock_ydl_class, error=Exception("ERROR: This video is DRM protected"))
+        with self.assertRaisesRegex(RuntimeError, "protegido por DRM"):
+            VideoDownloader("out").download("https://s.com/v", "1080p", container="mkv", subtitles=True)
+
     @patch("downloader.get_ffmpeg_path", return_value=None)
     def test_quality_formats_without_ffmpeg(self, _):
         dl = VideoDownloader(output_dir="out")
         self.assertNotIn("merge_output_format", dl._get_options("best"))
         self.assertNotIn("postprocessors", dl._get_options("audio"))
+        self.assertNotIn("postprocessors", dl._get_options("best", container="mkv"))
 
     @patch("downloader.get_ffmpeg_path", return_value="/usr/bin/ffmpeg")
     def test_clip_options(self, _):
@@ -179,7 +275,7 @@ class TestVideoDownloader(unittest.TestCase):
             "formats": [
                 {"format_id": "hls-720", "ext": "mp4", "height": 720, "resolution": "1280x720", "vcodec": "avc1",
                  "acodec": "none", "filesize_approx": 1000, "url": "https://cdn/x.m3u8"},
-                {"format_id": "a-pt", "ext": "m4a", "vcodec": "none", "acodec": "mp4a", "language": "pt"},
+                {"format_id": "a-pt", "tbr": 128.5, "ext": "m4a", "vcodec": "none", "acodec": "mp4a", "language": "pt"},
                 {"format_id": "a-en", "ext": "m4a", "vcodec": "none", "acodec": "mp4a", "language": "en"},
             ],
         }
@@ -190,7 +286,8 @@ class TestVideoDownloader(unittest.TestCase):
         self.assertEqual((result["duration"], result["is_live"], result["has_drm"]), (90.5, False, False))
         self.assertEqual(result["formats"][0], {"format_id": "hls-720", "ext": "mp4", "height": 720,
                                                 "resolution": "1280x720", "vcodec": "avc1", "acodec": "none",
-                                                "filesize": 1000})
+                                                "filesize": 1000, "tbr": None})
+        self.assertEqual(result["formats"][1]["tbr"], 128.5)  # bitrate para o modal de Detalhes
         self.assertEqual(result["audio_langs"], ["en", "pt"])
         self.assertEqual(result["subtitles"], ["en", "pt"])
         self.assertNotIn("description", result)

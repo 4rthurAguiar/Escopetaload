@@ -39,7 +39,10 @@ async function errorDetail(res: Response): Promise<string> {
   return `HTTP ${res.status}`;
 }
 
-async function run({ url, quality, useCookies, startTime, endTime, headers, directMedia }: StartMessage): Promise<void> {
+async function run({
+  url, quality, useCookies, startTime, endTime, headers, directMedia,
+  container, audioLangs, preferOriginalAudio, subtitles, subtitleLangs, throttleRate,
+}: StartMessage): Promise<void> {
   const base = await getBackendUrl();
   let jobId: string | undefined;
 
@@ -61,6 +64,13 @@ async function run({ url, quality, useCookies, startTime, endTime, headers, dire
       // JSON.stringify omite campos undefined: start_time/end_time só vão quando definidos
       body: JSON.stringify({
         url, quality, cookies_netscape, start_time: startTime, end_time: endTime, headers, direct_media: directMedia || undefined,
+        // Valores padrão também ficam de fora: o backend já assume mp4, sem legendas e sem limite
+        container: container === 'mkv' ? container : undefined,
+        audio_langs: audioLangs?.length ? audioLangs : undefined,
+        prefer_original_audio: preferOriginalAudio || undefined,
+        subtitles: subtitles || undefined,
+        subtitle_langs: subtitles && subtitleLangs?.length ? subtitleLangs : undefined,
+        throttle_rate: throttleRate || undefined,
       }),
     });
     if (!created.ok) throw new Error(await errorDetail(created));

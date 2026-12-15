@@ -49,7 +49,7 @@ app = FastAPI(title="EscopetaLoad", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origin_regex=ALLOWED_ORIGIN_REGEX,
-    allow_methods=["GET", "POST", "DELETE"],
+    allow_methods=["GET", "POST", "PUT", "DELETE"],
     allow_headers=["Content-Type"],
 )
 
@@ -85,6 +85,10 @@ class DownloadRequest(BaseModel):
     headers: Optional[Dict[str, str]] = None
     # URL de stream (.m3u8/.mpd/.mp4...) do sniffer, não de página: só o extrator genérico do yt-dlp
     direct_media: bool = False
+
+
+class SettingsRequest(BaseModel):
+    max_parallel_downloads: int = Field(ge=jobs.MIN_PARALLEL, le=jobs.MAX_PARALLEL)
 
 
 class ProbeRequest(BaseModel):
@@ -136,7 +140,21 @@ def health():
         # "probe" anuncia POST /api/probe, headers do sniffer e URLs de qualquer site público
         "probe": True,
         "yt_dlp_version": yt_dlp.version.__version__,
+        "max_parallel_downloads": jobs.max_parallel,
     }
+
+
+@app.put("/api/settings")
+def update_settings(req: SettingsRequest):
+    jobs.set_max_parallel(req.max_parallel_downloads)
+    return {"max_parallel_downloads": jobs.max_parallel}
+
+
+@router.get("")
+def list_downloads():
+    # list() copia de uma vez: as threads dos jobs podem mexer no dicionário enquanto isso
+    recent = sorted(list(jobs.jobs.values()), key=lambda job: job.created, reverse=True)
+    return [{"job_id": job.id, "created": job.created, **job.event()} for job in recent]
 
 
 @router.post("", status_code=202)
@@ -202,8 +220,10 @@ def download_file(job_id: str):
 
 @router.delete("/{job_id}", status_code=204)
 def delete_download(job_id: str):
-    if not jobs.discard(job_id):
-        raise HTTPException(404, "Job não encontrado.")
+    # Ativo ou na fila: cancela e fica na lista como "cancelled" para o SSE e o GET /api/downloads mostrarem o fim.
+    # Já terminado: descarta e limpa
+    if not jobs.cancel(get_job(job_id)):
+        jobs.discard(job_id)
     return Response(status_code=204)
 
 

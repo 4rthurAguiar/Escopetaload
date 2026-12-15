@@ -31,6 +31,14 @@
         <label for="pref-subtitle-langs">Idiomas de legenda</label>
         <input id="pref-subtitle-langs" type="text" placeholder="pt, pt-BR, en" autocomplete="off" />
         <label class="check"><input id="pref-throttle-youtube" type="checkbox" /> Limitar velocidade no YouTube (2 MB/s)</label>
+        <label for="pref-parallel">Downloads simultâneos</label>
+        <select id="pref-parallel">
+          <option value="1">1</option>
+          <option value="2" selected>2</option>
+          <option value="3">3</option>
+          <option value="4">4</option>
+          <option value="5">5</option>
+        </select>
       </fieldset>
       <label for="backend-url">URL do Backend local</label>
       <input id="backend-url" type="url" placeholder="http://127.0.0.1:8765" />
@@ -97,16 +105,15 @@
         </div>
       </details>
 
-      <footer id="job" hidden>
-        <div id="job-preview" class="job-preview" hidden>
-          <img id="job-thumb" alt="" hidden />
-          <span id="job-title" class="card-title"></span>
+      <p id="status" class="hint error" role="alert"></p>
+
+      <section id="jobs" class="jobs" aria-labelledby="jobs-title" hidden>
+        <div class="jobs-head">
+          <h2 id="jobs-title">Downloads</h2>
+          <button id="clear-completed" type="button" class="chip" hidden>Esconder concluídos</button>
         </div>
-        <div class="progress" role="progressbar" aria-label="Progresso do download" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
-          <div id="bar"></div>
-        </div>
-        <p id="status" aria-live="polite"></p>
-      </footer>
+        <ul id="job-list" aria-live="polite"></ul>
+      </section>
     </main>
 
     <dialog id="details" aria-labelledby="details-title">

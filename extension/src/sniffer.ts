@@ -109,9 +109,14 @@ export async function getMedia(tabId: number): Promise<MediaItem[]> {
   return (stored[key(tabId)] as MediaItem[] | undefined) ?? [];
 }
 
-// Eventos chegam em rajada: ler-e-gravar em fila para um não apagar o item do outro
+export async function getJobs(): Promise<Record<string, JobState>> {
+  const { jobs } = (await chrome.storage.session.get('jobs')) as { jobs?: Record<string, JobState> };
+  return jobs ?? {};
+}
+
+// Eventos (mídias e progresso de downloads paralelos) chegam em rajada: ler-e-gravar em fila para um não apagar o do outro
 let queue: Promise<unknown> = Promise.resolve();
-function serial(fn: () => Promise<void>): Promise<void> {
+export function serial(fn: () => Promise<void>): Promise<void> {
   const next = queue.then(fn);
   queue = next.catch(() => {});
   return next;
@@ -135,10 +140,14 @@ export const clearMedia = (tabId: number) =>
     await updateBadge();
   });
 
-/** Badge com o total de mídias da aba ativa, sem tampar o progresso de um download em andamento. */
+/** Badge: % de um download, "N↓" de vários em paralelo ou, sem downloads ativos, o total de mídias da aba ativa. */
 export async function updateBadge(): Promise<void> {
-  const { job } = (await chrome.storage.session.get('job')) as { job?: JobState };
-  if (job && !TERMINAL.includes(job.status)) return;
+  const active = Object.values(await getJobs()).filter((job) => !TERMINAL.includes(job.status));
+  if (active.length) {
+    await chrome.action.setBadgeText({ text: active.length === 1 ? `${Math.round(active[0].percent)}%` : `${active.length}↓` });
+    await chrome.action.setBadgeBackgroundColor({ color: '#f97316' });
+    return;
+  }
   const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
   const count = tab?.id === undefined ? 0 : (await getMedia(tab.id)).length;
   await chrome.action.setBadgeText({ text: count ? String(count) : '' });

@@ -5,7 +5,7 @@ export type Quality = 'best' | '1080p' | '720p' | '480p' | 'audio' | (string & {
 
 export const PRESETS: string[] = ['best', '1080p', '720p', '480p', 'audio'];
 
-export type JobStatus = 'queued' | 'downloading' | 'processing' | 'completed' | 'error';
+export type JobStatus = 'queued' | 'downloading' | 'processing' | 'completed' | 'error' | 'cancelled';
 
 /** Evento SSE emitido por GET /api/downloads/{id}/events. */
 export interface JobEvent {
@@ -17,11 +17,18 @@ export interface JobEvent {
   error?: string;
 }
 
-/** Estado do job ativo guardado em chrome.storage.session (chave "job"). */
+/** Um download da fila, em chrome.storage.session (chave "jobs": Record<id, JobState>). */
 export interface JobState extends JobEvent {
+  /** Chave na extensão (o jobId do backend só existe depois do POST e muda ao repetir). */
+  id: string;
   jobId?: string;
-  /** Miniatura do vídeo em download (prévia no rodapé do popup). */
+  createdAt: number;
+  /** Miniatura do vídeo (prévia na lista de downloads do popup). */
   thumbnail?: string;
+  /** Devolvido por chrome.downloads.download: Abrir/Pasta no popup. */
+  downloadId?: number;
+  /** Pedido original (sem cookies, que são relidos) para Repetir. */
+  request?: StartMessage;
 }
 
 export interface StartMessage {
@@ -48,6 +55,14 @@ export interface StartMessage {
   title?: string;
   thumbnail?: string;
 }
+
+/** Mensagens do popup para o service worker. */
+export type BgMessage =
+  | StartMessage
+  | { type: 'cancel'; id: string }
+  | { type: 'retry'; id: string }
+  | { type: 'dismiss'; id: string }
+  | { type: 'clearCompleted' };
 
 /** Mídia capturada pelo sniffer numa aba (chrome.storage.session, chave "media_<tabId>"). */
 export interface MediaItem {
@@ -80,7 +95,7 @@ export interface ProbeResult {
   subtitles?: string[];
 }
 
-export const TERMINAL: JobStatus[] = ['completed', 'error'];
+export const TERMINAL: JobStatus[] = ['completed', 'error', 'cancelled'];
 
 export const DEFAULT_BACKEND_URL = 'http://127.0.0.1:8765';
 

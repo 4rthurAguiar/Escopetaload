@@ -1,5 +1,5 @@
 import { beforeAll, describe, expect, it, vi } from 'vitest';
-import type { MediaItem, ProbeResult, StartMessage } from '../types';
+import type { JobState, MediaItem, ProbeResult, StartMessage } from '../types';
 
 // DOM mínimo (sem jsdom): só o que popup.ts usa
 class FakeElement {
@@ -74,7 +74,7 @@ const elements: Record<string, FakeElement> = {};
 /** Começa como no popup.html: painéis que nascem ocultos. */
 function resetDom() {
   for (const id in elements) delete elements[id];
-  for (const id of ['clip', 'job', 'active-flags', 'audio-only-row']) (elements[id] = new FakeElement()).hidden = true;
+  for (const id of ['clip', 'jobs', 'clear-completed', 'active-flags', 'audio-only-row']) (elements[id] = new FakeElement()).hidden = true;
 }
 resetDom();
 vi.stubGlobal('document', {
@@ -94,6 +94,8 @@ const sniffed: MediaItem = {
   headers: { Referer: 'https://site.com/', Origin: 'https://site.com' },
 };
 const sendMessage = vi.fn();
+const downloadsOpen = vi.fn();
+const downloadsShow = vi.fn();
 const lastMessage = () => sendMessage.mock.lastCall![0] as StartMessage;
 let onSessionChanged: (changes: Record<string, { newValue?: unknown }>) => void;
 let store: Record<string, unknown> = {}; // chrome.storage.local
@@ -114,6 +116,7 @@ vi.stubGlobal('chrome', {
   tabs: { query: async () => [tab], reload: async () => {} },
   permissions: { request: async () => true, contains: async () => true },
   runtime: { sendMessage },
+  downloads: { open: downloadsOpen, show: downloadsShow },
 });
 
 /** Clica em Baixar como o usuário faria depois de o job anterior terminar. */
@@ -127,8 +130,8 @@ it('mídia já marcada envia a URL atual e os headers capturados', async () => {
   const radio = () => (cards()[0] ? radioOf(cards()[0]) : undefined);
   await vi.waitFor(() => expect(radio()?.checked).toBe(true));
   expect(elements.url.value).toBe(sniffed.url);
-  // há mídia detectada: o campo manual fica recolhido; sem download ainda, sem rodapé de progresso
-  expect([elements.manual.open, elements.job.hidden, elements.clip.hidden]).toEqual([false, true, true]);
+  // há mídia detectada: o campo manual fica recolhido; sem download ainda, sem lista de downloads
+  expect([elements.manual.open, elements.jobs.hidden, elements.clip.hidden]).toEqual([false, true, true]);
 
   elements.download.dispatch('click');
   const msg = sendMessage.mock.calls[0][0] as StartMessage;
@@ -155,10 +158,13 @@ it('escolher o stream analisa DRM com direct_media; URL digitada volta a ser pá
 
 it('download recusado por DRM mostra o aviso, e some no próximo download', () => {
   expect(elements.drm.hidden).toBe(true);
-  onSessionChanged({ job: { newValue: { status: 'error', percent: 0, message: '', error: 'Este vídeo é protegido por DRM e não pode ser baixado' } } });
+  const refused: JobState = { id: 'a', createdAt: 1, status: 'error', percent: 0, message: '', error: 'Este vídeo é protegido por DRM e não pode ser baixado' };
+  onSessionChanged({ jobs: { newValue: { a: refused } } });
   expect(elements.drm.hidden).toBe(false);
-  onSessionChanged({ job: { newValue: { status: 'queued', percent: 0, message: 'Na fila...' } } });
+  onSessionChanged({ jobs: { newValue: { a: refused, b: { id: 'b', createdAt: 2, status: 'queued', percent: 0, message: 'Na fila...' } } } });
   expect(elements.drm.hidden).toBe(true);
+  onSessionChanged({ jobs: { newValue: undefined } }); // storage limpo: lista some
+  expect(elements.jobs.hidden).toBe(true);
 });
 
 it('card do stream: só Baixar + menu ⋯ com Copiar URL, Detalhes, Só áudio e Recortar trecho', async () => {
@@ -191,16 +197,13 @@ it('card do stream: só Baixar + menu ⋯ com Copiar URL, Detalhes, Só áudio e
   elements.url.value = 'https://site.com/outra';
   elements.download.disabled = false;
   button(card, 'Só áudio (MP3)').dispatch('click');
-  expect(elements.job.hidden).toBe(false); // download em curso: rodapé de progresso aparece
   expect(lastMessage()).toMatchObject({ url: sniffed.url, quality: 'audio', headers: sniffed.headers, directMedia: true });
 
-  // Com um download em andamento, os botões do card não disparam outro
+  // Downloads em paralelo: Baixar continua liberado com outro em andamento
   sendMessage.mockClear();
   button(card, 'Baixar').dispatch('click');
-  expect(sendMessage).not.toHaveBeenCalled();
-  elements.download.disabled = false;
-  button(card, 'Baixar').dispatch('click');
   expect(lastMessage()).toMatchObject({ url: sniffed.url, quality: 'best' });
+  expect([elements.download.disabled, elements.download.textContent]).toEqual([false, '']);
 
   button(card, 'Recortar trecho').dispatch('click');
   expect([elements.clip.hidden, focused]).toEqual([false, elements['clip-start']]);
@@ -333,25 +336,14 @@ describe('backend online, página do YouTube', () => {
     expect([a.open, b.open]).toEqual([false, false]);
   });
 
-  it('baixar mostra no rodapé a thumbnail e o título do vídeo', () => {
+  it('baixar manda a thumbnail e o título do card como prévia', () => {
     elements['audio-only-site'].checked = false;
     elements['audio-only-site'].dispatch('change');
     clickDownload(button(cards()[0], 'Baixar'));
     expect(lastMessage()).toMatchObject({ url: pageUrl, title: 'Vídeo de teste', thumbnail: probeResult.thumbnail });
-    expect([elements.job.hidden, elements['job-preview'].hidden, elements['job-thumb'].hidden]).toEqual([false, false, false]);
-    expect([elements['job-thumb'].src, elements['job-title'].textContent]).toEqual([probeResult.thumbnail, 'Vídeo de teste']);
-    // reabrir o popup: o estado do job guardado pelo service worker traz a prévia de volta
-    onSessionChanged({ job: { newValue: { status: 'downloading', percent: 45, message: 'Baixando [MP4]: 45.0%', title: 'Título final', thumbnail: 'http://inseguro/x.jpg' } } });
-    expect([elements['job-title'].textContent, elements['job-thumb'].hidden]).toEqual(['Título final', true]); // só https
     // stream sem título: o host vira o título
     clickDownload(button(cards()[1], 'Baixar'));
     expect(lastMessage()).toMatchObject({ title: 'cdn.site.com', thumbnail: undefined });
-    // thumbnail quebrada some e não volta a cada evento
-    onSessionChanged({ job: { newValue: { status: 'downloading', percent: 1, message: '', title: 'x', thumbnail: 'https://cdn/quebrada.jpg' } } });
-    elements['job-thumb'].dispatch('error');
-    onSessionChanged({ job: { newValue: { status: 'downloading', percent: 2, message: '', title: 'x', thumbnail: 'https://cdn/quebrada.jpg' } } });
-    expect([elements['job-thumb'].hidden, elements['job-preview'].hidden]).toEqual([true, false]);
-    onSessionChanged({ job: { newValue: { status: 'completed', percent: 100, message: 'Concluído' } } });
   });
 
   it('card da página com thumbnail, duração e resolução; Detalhes com codecs e bitrate', () => {
@@ -485,5 +477,101 @@ describe('aba sem vídeo (ex.: WhatsApp Web) e link colado', () => {
     elements.url.dispatch('input');
     await vi.waitFor(() => expect(cards()).toHaveLength(0));
     expect([elements['probe-status'].textContent, elements.redetect.hidden]).toEqual(['Nenhuma mídia detectada nesta aba.', false]);
+  });
+});
+
+describe('lista de downloads (fila)', () => {
+  const items = () => elements['job-list'].children as FakeElement[];
+  const labels = (item: FakeElement) => all(item).filter((e) => e.tagName === 'button').map((b) => b.textContent);
+  const job = (id: string, createdAt: number, extra: Partial<JobState>): JobState =>
+    ({ id, createdAt, status: 'downloading', percent: 0, message: '', title: `Vídeo ${id}`, ...extra });
+  let jobs: Record<string, JobState>;
+  const update = () => onSessionChanged({ jobs: { newValue: structuredClone(jobs) } });
+
+  beforeAll(async () => {
+    resetDom();
+    store = { maxParallel: 3 };
+    tab = { id: 10, url: 'https://site.com/x' };
+    tabMedia = [];
+    vi.mocked(fetch).mockImplementation(async (url) =>
+      new Response(JSON.stringify(String(url).endsWith('/api/probe') ? { is_live: false, has_drm: false, formats: [] } : { status: 'ok', clip: true })));
+    vi.resetModules();
+    await import('../popup/popup');
+    await vi.waitFor(() => expect(elements['pref-parallel'].value).toBe('3'));
+  });
+
+  it('do mais recente ao mais antigo, com só as ações de cada estado', () => {
+    const request: StartMessage = { type: 'start', url: 'https://site.com/x', quality: 'best', useCookies: false };
+    jobs = {
+      q: job('q', 1, { status: 'queued', message: 'Na fila...' }),
+      d: job('d', 2, { percent: 45, message: 'Baixando: 45.0% (2MiB/s, ETA: 00:10)', thumbnail: 'https://i.ytimg.com/t.jpg' }),
+      c: job('c', 3, { status: 'completed', percent: 100, downloadId: 42 }),
+      e: job('e', 4, { status: 'error', error: 'rede caiu', request }),
+      x: job('x', 5, { status: 'cancelled', request }),
+      p: job('p', 6, { status: 'processing', percent: 100, thumbnail: 'http://inseguro/t.jpg' }),
+    };
+    update();
+    expect(elements.jobs.hidden).toBe(false);
+    expect(elements['clear-completed'].hidden).toBe(false);
+    expect(items().map((i) => text(all(i).find((e) => e.className === 'job-title')!))).toEqual(
+      ['Vídeo p', 'Vídeo x', 'Vídeo e', 'Vídeo c', 'Vídeo d', 'Vídeo q']);
+    expect(items().map(labels)).toEqual([
+      ['Cancelar'], ['Repetir', '✕'], ['Repetir', '✕'], ['Abrir', 'Pasta', '✕'], ['Cancelar'], ['Cancelar'],
+    ]);
+    const status = (i: number) => all(items()[i]).find((e) => String(e.className).startsWith('job-status'))!.textContent;
+    expect([status(1), status(2), status(3), status(4), status(5)])
+      .toEqual(['Cancelado', 'Erro: rede caiu', 'Concluído', 'Baixando: 45.0% (2MiB/s, ETA: 00:10)', 'Na fila...']);
+    // thumbnail pequena só https
+    expect(all(items()[4]).find((e) => e.tagName === 'img')?.src).toBe('https://i.ytimg.com/t.jpg');
+    expect(all(items()[0]).some((e) => e.tagName === 'img')).toBe(false);
+    const bar = all(items()[4]).find((e) => String(e.className).startsWith('bar'))!;
+    expect([bar.style.width, bar.className]).toEqual(['45%', 'bar downloading']);
+  });
+
+  it('progresso atualiza no lugar (o botão Cancelar não é recriado no meio do clique)', () => {
+    const before = all(items()[4]).find((e) => e.textContent === 'Cancelar');
+    jobs.d = { ...jobs.d, percent: 60, message: 'Baixando: 60.0%' };
+    update();
+    const after = all(items()[4]).find((e) => e.textContent === 'Cancelar');
+    expect(after).toBe(before);
+    expect(all(items()[4]).find((e) => String(e.className).startsWith('bar'))!.style.width).toBe('60%');
+  });
+
+  it('botões mandam cancel/retry/dismiss/clearCompleted e abrem pelo chrome.downloads', () => {
+    const click = (i: number, label: string) => all(items()[i]).find((e) => e.textContent === label)!.dispatch('click');
+    sendMessage.mockClear();
+    click(4, 'Cancelar');
+    click(2, 'Repetir');
+    click(1, '✕');
+    elements['clear-completed'].dispatch('click');
+    expect(sendMessage.mock.calls.map(([m]) => m)).toEqual([
+      { type: 'cancel', id: 'd' }, { type: 'retry', id: 'e' }, { type: 'dismiss', id: 'x' }, { type: 'clearCompleted' },
+    ]);
+    click(3, 'Abrir');
+    click(3, 'Pasta');
+    expect([downloadsOpen.mock.calls, downloadsShow.mock.calls]).toEqual([[[42]], [[42]]]);
+
+    // concluído sem downloadId (download do navegador falhou): sem Abrir/Pasta; sem concluídos, sem "Esconder concluídos"
+    jobs = { c: job('c', 3, { status: 'completed', percent: 100 }) };
+    update();
+    expect(items().map(labels)).toEqual([['✕']]);
+    jobs = { e: job('e', 4, { status: 'error', error: 'x' }) };
+    update();
+    expect(elements['clear-completed'].hidden).toBe(true);
+    expect(items().map(labels)).toEqual([['✕']]); // sem pedido salvo não há o que repetir
+  });
+
+  it('downloads simultâneos: salvo no storage e enviado ao backend (ao abrir e ao mudar)', async () => {
+    const puts = () => vi.mocked(fetch).mock.calls
+      .filter(([url, init]) => String(url).endsWith('/api/settings') && init?.method === 'PUT')
+      .map(([, init]) => JSON.parse(String(init!.body)));
+    // checkHealth com o backend online (ao abrir o popup ou salvar a URL do backend) sincroniza o valor salvo
+    elements['backend-url'].value = 'http://127.0.0.1:8765';
+    elements.settings.dispatch('submit');
+    await vi.waitFor(() => expect(puts()).toContainEqual({ max_parallel_downloads: 3 }));
+    elements['pref-parallel'].value = '5';
+    elements['pref-parallel'].dispatch('change');
+    await vi.waitFor(() => expect(puts().at(-1)).toEqual({ max_parallel_downloads: 5 }));
+    expect(store.maxParallel).toBe(5);
   });
 });

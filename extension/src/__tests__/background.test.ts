@@ -1,8 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import type { JobState, StartMessage } from '../types';
+import type { BgMessage, JobState, StartMessage } from '../types';
 
 // Service worker com chrome.* e fetch simulados: o recorte nunca pode virar download completo em silêncio
-let listener: (msg: StartMessage) => void;
+let listener: (msg: BgMessage) => void;
 let onHeaders: (d: Partial<chrome.webRequest.OnHeadersReceivedDetails>) => void;
 let onRemoved: (tabId: number) => void;
 type Sent = { tabId: number; requestId: string; requestHeaders?: chrome.webRequest.HttpHeader[] };
@@ -13,8 +13,10 @@ let onCompleted: (d: { requestId: string }) => void;
 let state: JobState | undefined;
 let session: Record<string, unknown> = {};
 let badge = '';
+let badgeColor = '';
 let activeTab = 1;
 const fetchMock = vi.fn();
+const notifyMock = vi.fn();
 
 vi.stubGlobal('fetch', fetchMock);
 vi.stubGlobal('chrome', {
@@ -22,17 +24,22 @@ vi.stubGlobal('chrome', {
   storage: {
     local: { get: async () => ({}) },
     session: {
-      get: async (key: string) => (key in session ? { [key]: session[key] } : {}),
+      // cópia, como o chrome.storage real: mexer no objeto lido não altera o guardado
+      get: async (key: string) => (key in session ? { [key]: structuredClone(session[key]) } : {}),
       set: async (items: Record<string, unknown>) => {
         Object.assign(session, items);
-        if (items.job) state = items.job as JobState;
+        // o download mais recente do mapa
+        if (items.jobs) state = Object.values(items.jobs as Record<string, JobState>).sort((a, b) => a.createdAt - b.createdAt).at(-1);
       },
       remove: async (key: string) => void delete session[key],
     },
   },
-  action: { setBadgeText: async ({ text }: { text: string }) => void (badge = text), setBadgeBackgroundColor: async () => {} },
-  notifications: { create: () => {} },
-  downloads: { download: async () => {} },
+  action: {
+    setBadgeText: async ({ text }: { text: string }) => void (badge = text),
+    setBadgeBackgroundColor: async ({ color }: { color: string }) => void (badgeColor = color),
+  },
+  notifications: { create: notifyMock },
+  downloads: { download: async () => 42 },
   webRequest: {
     onHeadersReceived: { addListener: (fn: typeof onHeaders) => (onHeaders = fn) },
     onBeforeSendHeaders: {
@@ -118,12 +125,16 @@ describe('background: proteção do recorte', () => {
     const thumbnail = 'https://i.ytimg.com/vi/x/hq.jpg';
     listener({ type: 'start', url: clipMsg.url, quality: 'best', useCookies: false, title: 'Título do card', thumbnail });
     expect((await settle())?.status).toBe('completed');
-    const jobs = set.mock.calls.map(([items]) => (items as { job?: JobState }).job).filter((j): j is JobState => !!j);
+    const jobs = set.mock.calls.map(([items]) => Object.values((items as { jobs?: Record<string, JobState> }).jobs ?? {})[0]);
+    // queued, jobId do backend, progresso, conclusão e o downloadId do chrome.downloads
     expect(jobs.map((j) => [j.status, j.title, j.thumbnail])).toEqual([
+      ['queued', 'Título do card', thumbnail],
       ['queued', 'Título do card', thumbnail],
       ['downloading', 'Título do card', thumbnail],
       ['completed', 'Título real', thumbnail],
+      ['completed', 'Título real', thumbnail],
     ]);
+    expect([jobs.at(-1)!.jobId, jobs.at(-1)!.downloadId]).toEqual(['j1', 42]);
     // prévia não vai ao backend
     expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({ url: clipMsg.url, quality: 'best' });
     set.mockRestore();
@@ -209,7 +220,7 @@ describe('background: sniffer de mídias', () => {
   });
 
   it('não sobrescreve o badge de um download em andamento', async () => {
-    session.job = { status: 'downloading', percent: 40, message: '' };
+    session.jobs = { a: { id: 'a', createdAt: 1, status: 'downloading', percent: 40, message: '' } };
     badge = '40%';
     media(1, 'https://cdn.site.com/v.mp4');
     await vi.waitFor(() => expect(stored(1)).toHaveLength(1));
@@ -249,5 +260,126 @@ describe('background: sniffer de mídias', () => {
     onHeaders({ tabId: 1, requestId: 'r10', statusCode: 307, type: 'media', url: 'https://www.site.com/v.mp4', responseHeaders: [] });
     onError({ requestId: 'r10' }); // redirect que falhou: limpa no erro
     expect(pendingHeaders.size).toBe(0);
+  });
+});
+
+/** SSE controlado pelo teste: cada push vira um evento, na hora. */
+function sseStream() {
+  let ctrl!: ReadableStreamDefaultController<Uint8Array>;
+  const body = new ReadableStream<Uint8Array>({ start: (c) => void (ctrl = c) });
+  return {
+    response: new Response(body, { headers: { 'Content-Type': 'text/event-stream' } }),
+    push: (e: object) => ctrl.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(e)}\n\n`)),
+    close: () => ctrl.close(),
+  };
+}
+
+describe('background: fila de downloads paralelos', () => {
+  const jobs = () => (session.jobs ?? {}) as Record<string, JobState>;
+  const byJobId = (jobId: string) => Object.values(jobs()).find((j) => j.jobId === jobId)!;
+  const start = (n: number, extra: Partial<StartMessage> = {}) =>
+    listener({ type: 'start', url: `https://youtu.be/v${n}`, quality: 'best', useCookies: false, title: `Vídeo ${n}`, ...extra });
+  let streams: Record<string, ReturnType<typeof sseStream>>;
+
+  beforeEach(() => {
+    session = {};
+    badge = '';
+    state = undefined;
+    streams = {};
+    notifyMock.mockReset();
+    fetchMock.mockReset();
+    let created = 0;
+    fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (init?.method === 'POST') return new Response(JSON.stringify({ job_id: `j${++created}` }), { status: 202 });
+      if (init?.method === 'DELETE') return new Response(null, { status: 204 });
+      const jobId = url.match(/downloads\/(j\d+)\/events/)![1];
+      init?.signal?.addEventListener('abort', () => streams[jobId].response.body?.cancel().catch(() => {}));
+      return (streams[jobId] = sseStream()).response;
+    });
+  });
+
+  it('dois downloads em paralelo não sobrescrevem um ao outro; badge mostra % com 1 e N↓ com 2+', async () => {
+    start(1);
+    await vi.waitFor(() => expect(streams.j1).toBeDefined());
+    streams.j1.push({ status: 'downloading', percent: 45, message: 'Baixando: 45%' });
+    await vi.waitFor(() => expect(badge).toBe('45%'));
+    expect(badgeColor).toBe('#f97316');
+
+    start(2);
+    await vi.waitFor(() => expect(streams.j2).toBeDefined());
+    // eventos intercalados dos dois SSEs, em rajada
+    for (let p = 1; p <= 5; p++) {
+      streams.j1.push({ status: 'downloading', percent: 50 + p, message: '' });
+      streams.j2.push({ status: 'downloading', percent: p, message: '' });
+    }
+    await vi.waitFor(() => expect([byJobId('j1')?.percent, byJobId('j2')?.percent]).toEqual([55, 5]));
+    expect(badge).toBe('2↓');
+
+    streams.j2.push({ status: 'completed', percent: 100, message: 'ok', title: 'Dois' });
+    streams.j2.close();
+    await vi.waitFor(() => expect(byJobId('j2').downloadId).toBe(42));
+    expect(badge).toBe('55%');
+    streams.j1.push({ status: 'error', percent: 0, message: 'Erro', error: 'falhou' });
+    streams.j1.close();
+    await vi.waitFor(() => expect(byJobId('j1').status).toBe('error'));
+    expect(Object.keys(jobs())).toHaveLength(2);
+    // sem downloads ativos: volta para a contagem azul de mídias da aba
+    await vi.waitFor(() => expect([badge, badgeColor]).toEqual(['', '#0ea5e9']));
+    expect(notifyMock.mock.calls.map(([n]) => n.title).sort()).toEqual(['Download concluído', 'Erro no download']);
+  });
+
+  it('cancel aborta só aquele SSE, manda DELETE e grava "cancelled" sem notificar erro', async () => {
+    start(1);
+    start(2);
+    await vi.waitFor(() => expect(streams.j1 && streams.j2).toBeDefined());
+    streams.j1.push({ status: 'downloading', percent: 30, message: '' });
+    await vi.waitFor(() => expect(byJobId('j1').percent).toBe(30));
+    listener({ type: 'cancel', id: byJobId('j1').id });
+    await vi.waitFor(() => expect(fetchMock.mock.calls.some(([, init]) => init?.method === 'DELETE')).toBe(true));
+    const deleted = fetchMock.mock.calls.filter(([, init]) => init?.method === 'DELETE').map(([url]) => url);
+    expect(deleted).toEqual(['http://127.0.0.1:8765/api/downloads/j1']);
+    expect(byJobId('j1')).toMatchObject({ status: 'cancelled', message: 'Cancelado' });
+
+    streams.j2.push({ status: 'downloading', percent: 70, message: '' }); // o outro segue
+    await vi.waitFor(() => expect(byJobId('j2').percent).toBe(70));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(byJobId('j1').status).toBe('cancelled'); // o abort não virou erro
+    expect(notifyMock).not.toHaveBeenCalled();
+    expect(badge).toBe('70%');
+  });
+
+  it('retry reinicia o pedido salvo no mesmo item, relendo cookies frescos', async () => {
+    let n = 0;
+    (chrome as unknown as { cookies?: unknown }).cookies = {
+      getAll: async () => [{ domain: '.youtube.com', hostOnly: false, path: '/', secure: true, session: true, name: 'SID', value: `v${++n}` }],
+    };
+    start(1, { useCookies: true, quality: '720p' });
+    await vi.waitFor(() => expect(streams.j1).toBeDefined());
+    streams.j1.push({ status: 'error', percent: 0, message: 'Erro', error: 'rede caiu' });
+    streams.j1.close();
+    await vi.waitFor(() => expect(byJobId('j1')?.status).toBe('error'));
+    const { id, request } = byJobId('j1');
+    expect(request).toMatchObject({ url: 'https://youtu.be/v1', quality: '720p', useCookies: true });
+
+    listener({ type: 'retry', id });
+    await vi.waitFor(() => expect(streams.j2).toBeDefined());
+    expect(Object.keys(jobs())).toEqual([id]); // mesmo item, sem duplicar
+    expect(jobs()[id]).toMatchObject({ jobId: 'j2', status: 'queued' });
+    expect(jobs()[id].error).toBeUndefined();
+    const posts = fetchMock.mock.calls.filter(([, init]) => init?.method === 'POST').map(([, init]) => JSON.parse(init.body));
+    expect(posts.map((b) => [b.quality, b.cookies_netscape.includes('SID\tv1'), b.cookies_netscape.includes('SID\tv2')]))
+      .toEqual([['720p', true, false], ['720p', false, true]]);
+    delete (chrome as unknown as { cookies?: unknown }).cookies;
+    streams.j2.close();
+  });
+
+  it('dismiss remove só terminais; clearCompleted remove os concluídos', async () => {
+    const job = (id: string, status: JobState['status']): JobState => ({ id, createdAt: 1, status, percent: 0, message: '' });
+    session.jobs = { a: job('a', 'completed'), b: job('b', 'error'), c: job('c', 'downloading'), d: job('d', 'cancelled'), e: job('e', 'completed') };
+    listener({ type: 'dismiss', id: 'c' }); // ativo fica
+    listener({ type: 'dismiss', id: 'b' });
+    await vi.waitFor(() => expect(Object.keys(jobs())).toEqual(['a', 'c', 'd', 'e']));
+    listener({ type: 'clearCompleted' });
+    await vi.waitFor(() => expect(Object.keys(jobs())).toEqual(['c', 'd']));
   });
 });

@@ -1,28 +1,69 @@
 /**
- * Service worker: cria o job no backend, acompanha o SSE, atualiza badge e dispara o download.
- * Roda aqui (e não no popup) para o download continuar se o popup for fechado. Também hospeda o sniffer de mídias.
+ * Service worker: fila de downloads paralelos. Cria cada job no backend, acompanha o SSE, atualiza badge e dispara o
+ * download. Roda aqui (e não no popup) para o download continuar se o popup for fechado. Também hospeda o sniffer.
  */
 
 import { getCookiesNetscape } from './cookies';
-import { registerSniffer } from './sniffer';
+import { getJobs, registerSniffer, serial, updateBadge } from './sniffer';
 import { readSse } from './sse';
-import { getBackendUrl, type JobEvent, type JobState, type StartMessage } from './types';
+import { TERMINAL, getBackendUrl, type BgMessage, type JobEvent, type JobState, type StartMessage } from './types';
 
 registerSniffer();
 
-chrome.runtime.onMessage.addListener((msg: StartMessage) => {
-  if (msg?.type === 'start') void run(msg);
+// Um por download em andamento: Cancelar interrompe o fetch do SSE daquele job e de nenhum outro
+const controllers = new Map<string, AbortController>();
+
+chrome.runtime.onMessage.addListener((msg: BgMessage) => {
+  if (msg?.type === 'start') void run(crypto.randomUUID(), msg);
+  else if (msg?.type === 'cancel') void cancel(msg.id);
+  else if (msg?.type === 'retry') void retry(msg.id);
+  else if (msg?.type === 'dismiss') {
+    void editJobs((jobs) => {
+      if (jobs[msg.id] && TERMINAL.includes(jobs[msg.id].status)) delete jobs[msg.id]; // ativo só sai cancelando
+    });
+  } else if (msg?.type === 'clearCompleted') {
+    void editJobs((jobs) => {
+      for (const job of Object.values(jobs)) if (job.status === 'completed') delete jobs[job.id];
+    });
+  }
 });
 
-async function setState(state: JobState): Promise<void> {
-  // Cada chamada de API da extensão também reinicia o timer de inatividade do service worker
-  await chrome.storage.session.set({ job: state });
-  const [text, color] =
-    state.status === 'completed' ? ['✓', '#16a34a']
-    : state.status === 'error' ? ['!', '#dc2626']
-    : [`${Math.round(state.percent)}%`, '#f97316'];
-  await chrome.action.setBadgeText({ text });
-  await chrome.action.setBadgeBackgroundColor({ color });
+/** Lê-altera-grava "jobs" na fila do sniffer: SSEs paralelos nunca sobrescrevem a atualização um do outro. */
+function editJobs(edit: (jobs: Record<string, JobState>) => void): Promise<void> {
+  return serial(async () => {
+    const jobs = await getJobs();
+    edit(jobs);
+    // Cada chamada de API da extensão também reinicia o timer de inatividade do service worker
+    await chrome.storage.session.set({ jobs });
+    await updateBadge();
+  });
+}
+
+const patchJob = (id: string, patch: Partial<JobState>) =>
+  editJobs((jobs) => {
+    if (jobs[id]) jobs[id] = { ...jobs[id], ...patch };
+  });
+
+async function cancel(id: string): Promise<void> {
+  controllers.get(id)?.abort(); // antes de gravar: run() não grava mais nada depois do abort
+  let jobId: string | undefined;
+  await editJobs((jobs) => {
+    const job = jobs[id];
+    if (!job || TERMINAL.includes(job.status)) return;
+    jobId = job.jobId;
+    jobs[id] = { ...job, status: 'cancelled', message: 'Cancelado' };
+  });
+  if (jobId) await deleteJob(jobId);
+}
+
+async function retry(id: string): Promise<void> {
+  const job = (await getJobs())[id];
+  if (job?.request && (job.status === 'error' || job.status === 'cancelled')) await run(id, job.request);
+}
+
+/** DELETE no backend: cancela de verdade (inclusive o FFmpeg) ou descarta o job; offline não importa aqui. */
+async function deleteJob(jobId: string): Promise<void> {
+  await fetch(`${await getBackendUrl()}/api/downloads/${jobId}`, { method: 'DELETE' }).catch(() => {});
 }
 
 function notify(title: string, message: string): void {
@@ -39,17 +80,25 @@ async function errorDetail(res: Response): Promise<string> {
   return `HTTP ${res.status}`;
 }
 
-async function run({
-  url, quality, useCookies, startTime, endTime, headers, directMedia,
-  container, audioLangs, preferOriginalAudio, subtitles, subtitleLangs, throttleRate, title, thumbnail,
-}: StartMessage): Promise<void> {
+async function run(id: string, request: StartMessage): Promise<void> {
+  const {
+    url, quality, useCookies, startTime, endTime, headers, directMedia,
+    container, audioLangs, preferOriginalAudio, subtitles, subtitleLangs, throttleRate, title, thumbnail,
+  } = request;
+  const controller = new AbortController();
+  controllers.set(id, controller);
+  const { signal } = controller;
+  // Depois de Cancelar nada mais é gravado: o "cancelled" não pode virar progresso ou erro
+  const setState = (patch: Partial<JobState>) => (signal.aborted ? Promise.resolve() : patchJob(id, patch));
   const base = await getBackendUrl();
   let jobId: string | undefined;
-  // Prévia do popup; o título final do backend (evento SSE) substitui o do card
-  const preview = { title, thumbnail };
 
   try {
-    await setState({ ...preview, status: 'queued', percent: 0, message: 'Enviando para o backend...' });
+    // Repetir reaproveita o id: a entrada é trocada inteira (sem jobId, erro ou downloadId do anterior).
+    // Título/thumbnail são a prévia do popup; o título final do backend (evento SSE) substitui o do card
+    await editJobs((jobs) => {
+      jobs[id] = { id, createdAt: Date.now(), request, title, thumbnail, status: 'queued', percent: 0, message: 'Enviando para o backend...' };
+    });
     if (startTime !== undefined || endTime !== undefined) {
       // Backend antigo ignora start_time/end_time e baixaria o vídeo inteiro em silêncio
       const health = await (await fetch(`${base}/api/health`)).json().catch(() => ({}));
@@ -77,28 +126,35 @@ async function run({
     });
     if (!created.ok) throw new Error(await errorDetail(created));
     jobId = (await created.json()).job_id as string;
+    // Cancelado durante o POST (sem signal nele para o jobId não se perder): o job recém-criado também sai
+    if (signal.aborted) return void (await deleteJob(jobId));
+    await setState({ jobId });
 
-    const stream = await fetch(`${base}/api/downloads/${jobId}/events`);
+    const stream = await fetch(`${base}/api/downloads/${jobId}/events`, { signal });
     if (!stream.ok || !stream.body) throw new Error(await errorDetail(stream));
 
     let last: JobEvent | undefined;
     for await (const event of readSse(stream.body)) {
       last = event;
-      await setState({ ...preview, ...event, jobId });
+      await setState(event);
     }
 
     if (last?.status === 'completed') {
-      await chrome.downloads.download({ url: `${base}/api/downloads/${jobId}/file` });
+      const downloadId = await chrome.downloads.download({ url: `${base}/api/downloads/${jobId}/file` });
+      await setState({ downloadId });
       notify('Download concluído', last.title ?? last.filename ?? '');
     } else if (last?.status === 'error') {
       notify('Erro no download', last.error ?? last.message);
-    } else {
+    } else if (last?.status !== 'cancelled') {
       throw new Error('Conexão com o backend interrompida.');
     }
   } catch (err) {
+    if (signal.aborted) return; // Cancelar: o estado "cancelled" já foi gravado, sem notificação de erro
     const message = (err as Error).message;
     const error = /failed to fetch|network/i.test(message) ? 'Backend offline ou inacessível.' : message;
-    await setState({ ...preview, status: 'error', percent: 0, message: 'Erro no download', error, jobId });
+    await setState({ status: 'error', percent: 0, message: 'Erro no download', error });
     notify('Erro no download', error);
+  } finally {
+    if (controllers.get(id) === controller) controllers.delete(id); // Repetir pode já ter posto outro
   }
 }

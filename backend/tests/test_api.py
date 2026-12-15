@@ -4,10 +4,13 @@ Testes da API: health, validação, fluxo job + SSE + arquivo + limpeza, cancela
 
 import json
 import os
+import sys
 import threading
+import time
 import unittest
 from unittest.mock import patch
 
+import yt_dlp
 from fastapi.testclient import TestClient
 
 import app as app_module
@@ -24,6 +27,13 @@ def fake_download(self, url, quality="best", cookies_netscape=None, start_time=N
     with open(path, "wb") as f:
         f.write(b"video-bytes")
     return {"path": path, "title": "Teste", "filename": os.path.basename(path)}
+
+
+def wait_until(condition, timeout=5.0):
+    deadline = time.monotonic() + timeout
+    while not condition():
+        assert time.monotonic() < deadline, "condição não atingida a tempo"
+        time.sleep(0.01)
 
 
 def read_events(client, job_id):
@@ -49,6 +59,7 @@ class TestApi(unittest.TestCase):
         self.assertIs(body["clip"], True)
         self.assertIs(body["probe"], True)
         self.assertTrue(body["yt_dlp_version"])
+        self.assertEqual(body["max_parallel_downloads"], jobs.max_parallel)
 
     def test_rejects_invalid_url_and_quality(self):
         for url in ("http://127.0.0.1:8765/api/health", "file:///etc/passwd", "texto aleatorio"):
@@ -154,14 +165,14 @@ class TestApi(unittest.TestCase):
             job = jobs.jobs[job_id]
             started.wait(5)
             self.assertEqual(self.client.delete(f"/api/downloads/{job_id}").status_code, 204)
+            # Cancelado continua listado e o SSE fecha com o evento terminal, sem erro falso
+            self.assertEqual(read_events(self.client, job_id)[-1], {"status": "cancelled", "percent": 0.0, "message": "Cancelado"})
             release.set()
-            for _ in range(100):
-                if job.status == "error" and not os.path.exists(job.dir):
-                    break
-                threading.Event().wait(0.02)
+            wait_until(lambda: not os.path.exists(job.dir))
 
-        self.assertEqual(job.error, "Download cancelado.")
-        self.assertFalse(os.path.exists(job.dir))
+        self.assertEqual((job.status, job.error), ("cancelled", None))
+        self.assertEqual(self.client.delete(f"/api/downloads/{job_id}").status_code, 204)  # terminal: descarta
+        self.assertNotIn(job_id, jobs.jobs)
         self.assertEqual(self.client.delete(f"/api/downloads/{job_id}").status_code, 404)
 
     @patch.object(jobs.VideoDownloader, "download", fake_download)
@@ -290,3 +301,106 @@ class TestApi(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Gate:
+    """download() falso que segura cada job até ser liberado, para observar a fila."""
+
+    def __init__(self):
+        self.running, self.release = [], threading.Event()
+
+    def patch(self):
+        def download(downloader, url, *args, **kwargs):
+            self.running.append(url)
+            self.release.wait(5)
+            return fake_download(downloader, url)
+
+        return patch.object(jobs.VideoDownloader, "download", download)
+
+
+@patch.object(app_module, "POLL_SECONDS", 0.01)
+class TestQueue(unittest.TestCase):
+
+    def setUp(self):
+        self.client = TestClient(app_module.app)
+        self.addCleanup(jobs.set_max_parallel, jobs.max_parallel)
+
+    def tearDown(self):
+        for job_id in list(jobs.jobs):
+            jobs.discard(job_id)
+        wait_until(lambda: jobs.active_downloads == 0)
+
+    def post(self, n):
+        return self.client.post("/api/downloads", json={"url": f"{VALID_URL}&n={n}"}).json()["job_id"]
+
+    def test_settings_validates_and_updates_health(self):
+        for bad in (0, 6, "x", None):
+            self.assertEqual(self.client.put("/api/settings", json={"max_parallel_downloads": bad}).status_code, 422, bad)
+        self.assertEqual(self.client.put("/api/settings", json={"max_parallel_downloads": 4}).json(), {"max_parallel_downloads": 4})
+        self.assertEqual(self.client.get("/api/health").json()["max_parallel_downloads"], 4)
+
+    def test_env_default_is_clamped(self):
+        for raw, expected in (("3", 3), ("9", 5), ("0", 1), ("abc", 2)):
+            with patch.dict(os.environ, {"ESCOPETALOAD_MAX_PARALLEL": raw}):
+                self.assertEqual(jobs._env_parallel(), expected, raw)
+
+    def test_queue_limits_parallel_and_lists_newest_first(self):
+        gate = Gate()
+        jobs.set_max_parallel(1)
+        with gate.patch():
+            first = self.post(1)
+            wait_until(lambda: len(gate.running) == 1)
+            second = self.post(2)
+            time.sleep(0.1)
+            self.assertEqual(len(gate.running), 1)  # só uma vaga
+            listed = self.client.get("/api/downloads").json()
+            self.assertEqual([j["job_id"] for j in listed], [second, first])
+            self.assertEqual((listed[0]["status"], listed[0]["message"]), ("queued", "Na fila..."))
+            self.assertEqual(set(listed[0]), {"job_id", "created", "status", "percent", "message"})
+
+            jobs.set_max_parallel(2)  # mudar em runtime acorda quem espera vaga
+            wait_until(lambda: len(gate.running) == 2)
+            gate.release.set()
+            wait_until(lambda: all(jobs.jobs[j].status == "completed" for j in (first, second)))
+        self.assertEqual(self.client.get("/api/downloads").json()[0]["filename"], "Teste [dQw4w9WgXcQ].mp4")
+
+    def test_cancel_while_queued_never_runs(self):
+        gate = Gate()
+        jobs.set_max_parallel(1)
+        with gate.patch():
+            first = self.post(1)
+            wait_until(lambda: len(gate.running) == 1)
+            queued = self.post(2)
+            job = jobs.jobs[queued]
+            self.assertEqual(self.client.delete(f"/api/downloads/{queued}").status_code, 204)
+            self.assertEqual(read_events(self.client, queued)[-1]["status"], "cancelled")
+            wait_until(lambda: not os.path.exists(job.dir))
+            gate.release.set()
+            wait_until(lambda: jobs.jobs[first].status == "completed")
+        self.assertEqual(len(gate.running), 1)  # o cancelado nunca chamou o yt-dlp
+        self.assertEqual(job.status, "cancelled")
+
+    def test_cancel_kills_only_that_jobs_ffmpeg(self):
+        procs = {}
+
+        def ffmpeg_download(downloader, url, *args, **kwargs):
+            # Mesmo caminho do FFmpegFD do yt-dlp: Popen do yt-dlp e espera o processo terminar
+            proc = yt_dlp.utils.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+            procs[url] = proc
+            if proc.wait() != 0:
+                raise RuntimeError(f"ffmpeg exited with code {proc.returncode}")
+            return fake_download(downloader, url)
+
+        jobs.set_max_parallel(2)
+        with patch.object(jobs.VideoDownloader, "download", ffmpeg_download):
+            victim, other = self.post(1), self.post(2)
+            wait_until(lambda: len(procs) == 2)
+            job = jobs.jobs[victim]
+            self.assertEqual(self.client.delete(f"/api/downloads/{victim}").status_code, 204)
+            self.assertIsNotNone(procs[f"{VALID_URL}&n=1"].poll())  # FFmpeg do job cancelado morreu
+            self.assertIsNone(procs[f"{VALID_URL}&n=2"].poll())  # o do download paralelo segue vivo
+            self.assertEqual(read_events(self.client, victim)[-1]["status"], "cancelled")
+            wait_until(lambda: not os.path.exists(job.dir))
+            self.assertEqual((job.status, job.error), ("cancelled", None))  # FFmpeg morto não vira erro
+            self.assertEqual(jobs.jobs[other].status, "queued")
+            jobs.cancel(jobs.jobs[other])

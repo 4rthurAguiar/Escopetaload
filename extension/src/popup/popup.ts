@@ -1,5 +1,5 @@
 import { getCookiesNetscape } from '../cookies';
-import { getMedia, sameMedia } from '../sniffer';
+import { getJobs, getMedia, sameMedia } from '../sniffer';
 import { formatTime, parseTime, validateRange } from '../time';
 import { isInstagramUrl, isValidUrl, isYoutubeUrl, parseLangs } from '../validators';
 import {
@@ -7,6 +7,7 @@ import {
   PRESETS,
   TERMINAL,
   getBackendUrl,
+  type BgMessage,
   type JobState,
   type MediaItem,
   type ProbeFormat,
@@ -43,9 +44,7 @@ const platform = $('platform');
 const quality = $<HTMLSelectElement>('quality');
 const useCookies = $<HTMLInputElement>('use-cookies');
 const downloadBtn = $<HTMLButtonElement>('download');
-const bar = $('bar');
-const progress = bar.parentElement!;
-const status = $('status');
+const status = $('status'); // erro de validação do último clique em Baixar
 const backendStatus = $('backend-status');
 const offline = $('offline');
 const settingsForm = $<HTMLFormElement>('settings');
@@ -60,9 +59,9 @@ const clipFeedback = $('clip-feedback');
 const isClip = () => !clip.hidden; // painel de recorte aberto = baixar só o trecho
 const manual = $<HTMLDetailsElement>('manual');
 const activeFlags = $('active-flags');
-const jobFooter = $('job');
-const jobPreview = $('job-preview');
-const jobThumb = $<HTMLImageElement>('job-thumb');
+const jobsSection = $('jobs');
+const jobList = $('job-list');
+const clearCompleted = $<HTMLButtonElement>('clear-completed');
 const mediaList = $('media-list');
 const probeStatus = $('probe-status');
 const drm = $('drm');
@@ -76,6 +75,7 @@ const prefSubtitleLangs = $<HTMLInputElement>('pref-subtitle-langs');
 const prefThrottle = $<HTMLInputElement>('pref-throttle-youtube');
 const audioOnlyRow = $('audio-only-row');
 const audioOnlySite = $<HTMLInputElement>('audio-only-site');
+const prefParallel = $<HTMLSelectElement>('pref-parallel');
 
 let tabId: number | undefined;
 let pageUrl = '';
@@ -98,7 +98,10 @@ let manualSeq = 0;
 let manualTimer: ReturnType<typeof setTimeout> | undefined;
 let formatsUrl = ''; // de qual URL são os "Formatos detectados" do seletor
 let selected: Choice | undefined; // mídia escolhida: título e thumbnail viram a prévia do download
-let failedThumb = ''; // thumbnail do rodapé que falhou ao carregar
+const failedThumbs = new Set<string>(); // thumbnails da lista de downloads que falharam ao carregar
+// Nó de cada download: o progresso muda no lugar, sem recriar o botão que o usuário pode estar clicando
+const jobViews = new Map<string, { key: string; node: HTMLElement; bar: HTMLElement; progress: HTMLElement; text: HTMLElement }>();
+const send = (msg: BgMessage) => void chrome.runtime.sendMessage(msg);
 
 function showDrm(): void {
   drm.hidden = !(probe?.has_drm || streamDrm || jobDrm);
@@ -340,25 +343,78 @@ function updatePlatform(): void {
   platform.className = `badge ${name.toLowerCase()}`;
 }
 
-function render(job: JobState): void {
-  const active = !TERMINAL.includes(job.status);
-  const percent = job.status === 'error' ? 100 : job.percent;
-  jobFooter.hidden = false; // rodapé só aparece depois do primeiro download
-  // Prévia de qual vídeo está baixando (fica no estado do job: sobrevive a fechar o popup)
-  const thumb = httpsOnly(job.thumbnail) ?? '';
-  if (jobThumb.src !== thumb) jobThumb.src = thumb;
-  jobThumb.hidden = !thumb || thumb === failedThumb;
-  $('job-title').textContent = job.title ?? '';
-  jobPreview.hidden = !job.title && jobThumb.hidden;
-  bar.style.width = `${percent}%`;
-  bar.className = job.status;
-  progress.setAttribute('aria-valuenow', String(Math.round(percent)));
-  status.className = job.status;
-  status.textContent = job.status === 'error' ? `Erro no download: ${job.error ?? job.message}` : job.message;
-  downloadBtn.disabled = active;
-  downloadBtn.textContent = active ? 'Baixando...' : 'Baixar';
-  jobDrm = job.status === 'error' && /\bDRM\b/.test(job.error ?? '');
+const jobStatusText = (job: JobState) =>
+  job.status === 'error' ? `Erro: ${job.error ?? job.message}`
+  : job.status === 'completed' ? 'Concluído'
+  : job.status === 'cancelled' ? 'Cancelado'
+  : job.message; // "Na fila...", "Baixando: 45.0% (2 MiB/s, ETA: 00:10)"...
+
+/** Item da lista de downloads com só as ações que valem no estado dele. */
+function buildJob(job: JobState, key: string) {
+  const title = job.title ?? job.filename ?? 'Download';
+  const thumb = httpsOnly(job.thumbnail);
+  const thumbs = thumb && !failedThumbs.has(thumb) ? [el('img', { src: thumb, alt: '' })] : [];
+  thumbs.forEach((img) => img.addEventListener('error', () => {
+    failedThumbs.add(thumb!); // não volta a cada atualização
+    img.hidden = true;
+  }));
+  const action = (text: string, run: () => void, label = text) => {
+    const btn = el('button', { type: 'button', className: 'chip', textContent: text, ariaLabel: `${label}: ${title}` });
+    btn.addEventListener('click', run);
+    return btn;
+  };
+  const { id, downloadId } = job;
+  const actions = !TERMINAL.includes(job.status) ? [action('Cancelar', () => send({ type: 'cancel', id }))] : [
+    ...(job.status === 'completed' && downloadId !== undefined ? [
+      action('Abrir', () => void chrome.downloads.open(downloadId)),
+      action('Pasta', () => void chrome.downloads.show(downloadId), 'Mostrar na pasta'),
+    ] : []),
+    ...(job.status !== 'completed' && job.request ? [action('Repetir', () => send({ type: 'retry', id }))] : []),
+    action('✕', () => send({ type: 'dismiss', id }), 'Esconder da lista'),
+  ];
+  const bar = el('div', { className: `bar ${job.status}` });
+  const progress = el('div', {
+    className: 'progress', role: 'progressbar', ariaLabel: `Progresso: ${title}`, ariaValueMin: '0', ariaValueMax: '100',
+  }, bar);
+  const text = el('p', { className: `job-status ${job.status}` });
+  const node = el('li', { className: 'job' },
+    ...thumbs, el('span', { className: 'job-title', title, textContent: title }), progress, text,
+    el('div', { className: 'job-actions' }, ...actions));
+  return { key, node, bar, progress, text };
+}
+
+/** Lista de downloads (do mais recente ao mais antigo), oculta quando vazia. */
+function renderJobs(jobs: Record<string, JobState>): void {
+  const list = Object.values(jobs).sort((a, b) => b.createdAt - a.createdAt);
+  for (const id of jobViews.keys()) if (!jobs[id]) jobViews.delete(id);
+  const nodes = list.map((job) => {
+    const key = [job.status, job.title, job.thumbnail, job.downloadId, !!job.request].join('|');
+    let view = jobViews.get(job.id);
+    if (view?.key !== key) jobViews.set(job.id, (view = buildJob(job, key)));
+    const percent = job.status === 'error' ? 100 : job.percent;
+    view.bar.style.width = `${percent}%`;
+    view.progress.ariaValueNow = String(Math.round(percent));
+    view.text.textContent = jobStatusText(job);
+    return view.node;
+  });
+  // Só troca os nós quando a lista muda: trocá-los no meio de um clique perderia o clique
+  if (nodes.length !== jobList.children.length || nodes.some((node, i) => jobList.children[i] !== node)) {
+    jobList.replaceChildren(...nodes);
+  }
+  jobsSection.hidden = !nodes.length;
+  clearCompleted.hidden = !list.some((job) => job.status === 'completed');
+  jobDrm = list[0]?.status === 'error' && /\bDRM\b/.test(list[0].error ?? ''); // aviso some no próximo download
   showDrm();
+}
+
+/** Manda ao backend o limite de downloads simultâneos salvo (lido do storage: pode rodar antes do init). */
+async function syncParallel(): Promise<void> {
+  const { maxParallel } = (await chrome.storage.local.get('maxParallel')) as { maxParallel?: number };
+  await fetch(`${await getBackendUrl()}/api/settings`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ max_parallel_downloads: maxParallel ?? 2 }),
+  }).catch(() => {}); // offline ou backend antigo: vale o padrão dele
 }
 
 async function checkHealth(): Promise<void> {
@@ -376,6 +432,7 @@ async function checkHealth(): Promise<void> {
   backendStatus.textContent = ok ? 'Conectado' : 'Offline';
   backendStatus.className = `pill ${ok ? 'online' : 'offline'}`;
   offline.hidden = ok;
+  if (ok) void syncParallel();
 }
 
 async function init(): Promise<void> {
@@ -384,7 +441,7 @@ async function init(): Promise<void> {
 
   const prefs = await chrome.storage.local.get([
     'quality', 'useCookies', 'container', 'audioLangs', 'preferOriginalAudio', 'subtitles', 'subtitleLangs',
-    'throttleYoutube', 'audioOnlySites',
+    'throttleYoutube', 'audioOnlySites', 'maxParallel',
   ]);
   savedQuality = PRESETS.includes(prefs.quality as string) ? (prefs.quality as Quality) : 'best';
   quality.value = savedQuality;
@@ -396,13 +453,13 @@ async function init(): Promise<void> {
   prefSubtitleLangs.value = ((prefs.subtitleLangs as string[] | undefined) ?? []).join(', ');
   prefThrottle.checked = !!prefs.throttleYoutube;
   audioOnlySites = (prefs.audioOnlySites as string[] | undefined) ?? [];
+  prefParallel.value = String(prefs.maxParallel ?? 2);
 
-  const { job } = (await chrome.storage.session.get('job')) as { job?: JobState };
-  if (job) render(job);
+  renderJobs(await getJobs());
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
   tabId = tab?.id;
   pageUrl = tab?.url && isValidUrl(tab.url) ? tab.url : '';
-  if (pageUrl && (!job || TERMINAL.includes(job.status))) urlInput.value = pageUrl;
+  if (pageUrl) urlInput.value = pageUrl;
   audioOnlyRow.hidden = !pageUrl;
   audioOnlySite.checked = !!pageUrl && audioOnlySites.includes(hostname(pageUrl));
   if (audioOnlySite.checked) quality.value = 'audio';
@@ -416,15 +473,11 @@ async function init(): Promise<void> {
 }
 
 chrome.storage.session.onChanged.addListener((changes) => {
-  if (changes.job?.newValue) render(changes.job.newValue as JobState);
+  if (changes.jobs) renderJobs((changes.jobs.newValue ?? {}) as Record<string, JobState>);
   if (tabId !== undefined && changes[`media_${tabId}`]) void renderMedia();
 });
 
-jobThumb.addEventListener('error', () => {
-  failedThumb = jobThumb.src;
-  jobThumb.hidden = true;
-  jobPreview.hidden = !$('job-title').textContent;
-});
+clearCompleted.addEventListener('click', () => send({ type: 'clearCompleted' }));
 
 urlInput.addEventListener('input', () => {
   selectedHeaders = undefined; // URL digitada não herda os headers da mídia capturada
@@ -516,6 +569,10 @@ audioOnlySite.addEventListener('change', () => {
 });
 
 prefContainer.addEventListener('change', () => void chrome.storage.local.set({ container: prefContainer.value }));
+prefParallel.addEventListener('change', async () => {
+  await chrome.storage.local.set({ maxParallel: Number(prefParallel.value) });
+  await syncParallel();
+});
 for (const [input, key] of [[prefAudioLangs, 'audioLangs'], [prefSubtitleLangs, 'subtitleLangs']] as const) {
   input.addEventListener('change', () => {
     const langs = parseLangs(input.value);
@@ -544,27 +601,27 @@ useCookies.addEventListener('change', async () => {
 });
 
 /** Baixa a URL do campo com a qualidade escolhida (ou `override`) e as preferências salvas. */
+/** Vários downloads podem rodar juntos: o service worker enfileira e o backend respeita o limite de simultâneos. */
 function startDownload(override?: Quality): void {
-  if (downloadBtn.disabled) return; // já há um download em andamento
   const url = urlInput.value.trim();
   if (!isValidUrl(url)) {
-    render({ status: 'error', percent: 0, message: '', error: 'URL inválida! Insira um link http(s) de um site público.' });
+    status.textContent = 'URL inválida! Insira um link http(s) de um site público.';
     return;
   }
   if (isClip() && !clipUnsupported.hidden) {
-    render({ status: 'error', percent: 0, message: '', error: clipUnsupported.textContent ?? '' });
+    status.textContent = clipUnsupported.textContent ?? '';
     return;
   }
   if (isClip()) [clipStart, clipEnd].forEach(normalizeTime);
   const range = isClip() ? validateRange(clipStart.value, clipEnd.value) : null;
   if (range && !range.ok) {
-    render({ status: 'error', percent: 0, message: '', error: range.error });
+    status.textContent = range.error;
     return;
   }
+  status.textContent = '';
   const preview = selected && sameMedia(url, selected.url) ? selected : undefined;
   const title = preview?.title ?? hostname(url);
   const thumbnail = preview?.thumbnail;
-  render({ status: 'queued', percent: 0, message: 'Preparando download...', title, thumbnail });
   // format_id veio da análise de uma URL: outra mídia usa a qualidade padrão
   const chosen = PRESETS.includes(quality.value) || sameMedia(url, formatsUrl) ? quality.value : savedQuality;
   const msg: StartMessage = {

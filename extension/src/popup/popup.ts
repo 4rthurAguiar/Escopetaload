@@ -43,6 +43,7 @@ let tabId: number | undefined;
 let pageUrl = '';
 let probe: ProbeResult | null | undefined; // undefined = analisando; null = sem resultado
 let selectedHeaders: Record<string, string> | undefined;
+let selectedDirectMedia = false; // URL escolhida é um stream do sniffer (não página nem player Spalla)
 let probeSeq = 0; // só a análise mais recente pode atualizar a tela
 let streamDrm = false; // stream .m3u8/.mpd escolhido no sniffer tem DRM
 let jobDrm = false; // download terminou recusado por DRM
@@ -69,14 +70,15 @@ async function renderMedia(): Promise<void> {
       input.type = 'radio';
       input.name = 'media';
       input.checked = sameMedia(choice.url, urlInput.value.trim());
-      if (input.checked) {
-        // Já marcada (aba aberta direto no .m3u8, token renovado): URL e headers seguem a mídia capturada
+      const select = () => {
         urlInput.value = choice.url;
         selectedHeaders = choice.headers;
-      }
+        selectedDirectMedia = choice.ext !== undefined && choice.ext !== 'spalla';
+      };
+      // Já marcada (aba aberta direto no .m3u8, token renovado): URL, headers e tipo seguem a mídia capturada
+      if (input.checked) select();
       input.addEventListener('change', () => {
-        urlInput.value = choice.url;
-        selectedHeaders = choice.headers;
+        select();
         updatePlatform();
         if (choice.ext === 'm3u8' || choice.ext === 'mpd') void checkStreamDrm(choice.url, choice.headers);
       });
@@ -91,13 +93,13 @@ async function renderMedia(): Promise<void> {
 }
 
 /** POST /api/probe; null se o backend estiver offline, demorar demais ou não reconhecer a URL. */
-async function fetchProbe(url: string, headers?: Record<string, string>): Promise<ProbeResult | null> {
+async function fetchProbe(url: string, headers?: Record<string, string>, directMedia = false): Promise<ProbeResult | null> {
   try {
     const cookies_netscape = useCookies.checked ? await getCookiesNetscape(url, headers?.Referer) : undefined;
     const res = await fetch(`${await getBackendUrl()}/api/probe`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ url, cookies_netscape, headers }),
+      body: JSON.stringify({ url, cookies_netscape, headers, direct_media: directMedia || undefined }),
       signal: AbortSignal.timeout(30000),
     });
     return res.ok ? await res.json() : null;
@@ -110,7 +112,7 @@ async function fetchProbe(url: string, headers?: Record<string, string>): Promis
 async function checkStreamDrm(url: string, headers?: Record<string, string>): Promise<void> {
   streamDrm = false;
   showDrm();
-  const result = await fetchProbe(url, headers);
+  const result = await fetchProbe(url, headers, true);
   if (!sameMedia(urlInput.value.trim(), url)) return; // usuário já escolheu outra coisa
   streamDrm = !!result?.has_drm;
   showDrm();
@@ -194,6 +196,7 @@ chrome.storage.session.onChanged.addListener((changes) => {
 
 urlInput.addEventListener('input', () => {
   selectedHeaders = undefined; // URL digitada não herda os headers da mídia capturada
+  selectedDirectMedia = false;
   streamDrm = false;
   updatePlatform();
   void renderMedia();
@@ -280,6 +283,7 @@ downloadBtn.addEventListener('click', () => {
     startTime: range?.startTime,
     endTime: range?.endTime,
     headers: selectedHeaders,
+    directMedia: selectedDirectMedia,
   };
   void chrome.runtime.sendMessage(msg);
 });

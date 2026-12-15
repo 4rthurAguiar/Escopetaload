@@ -29,7 +29,7 @@ const MAX_PER_TAB = 50;
 const MAX_PENDING = 500;
 
 type ResponseDetails = Pick<chrome.webRequest.OnHeadersReceivedDetails, 'url' | 'initiator' | 'responseHeaders'> &
-  Partial<Pick<chrome.webRequest.OnHeadersReceivedDetails, 'type'>>;
+  Partial<Pick<chrome.webRequest.OnHeadersReceivedDetails, 'type' | 'statusCode'>>;
 
 /**
  * Converte uma resposta de rede em mídia detectada, ou null se não for mídia baixável.
@@ -37,6 +37,8 @@ type ResponseDetails = Pick<chrome.webRequest.OnHeadersReceivedDetails, 'url' | 
  */
 export function mediaFromResponse(d: ResponseDetails, sent: Record<string, string> = {}): MediaItem | null {
   if (d.url.length > MAX_URL_LENGTH || !isValidUrl(d.url)) return null;
+  // Redirect (a URL final chega depois, com o mesmo requestId) ou erro: não é mídia que tocou
+  if (d.statusCode !== undefined && (d.statusCode < 200 || d.statusCode >= 300)) return null;
   // Iframe só interessa se for o player Spalla; sem Referer/Origin do portal: o backend usa o da Spalla
   if (SPALLA_PLAYER.test(d.url)) return { url: d.url, ext: 'spalla', headers: { 'User-Agent': navigator.userAgent } };
   if (d.type === 'sub_frame') return null;
@@ -163,7 +165,8 @@ export function registerSniffer(): void {
   chrome.webRequest.onHeadersReceived.addListener(
     (d) => {
       const sent = pendingHeaders.get(d.requestId);
-      pendingHeaders.delete(d.requestId); // redirect manda de novo em onBeforeSendHeaders
+      // Num 3xx o mesmo requestId ainda vai receber a resposta final: os headers ficam para ela
+      if (!(d.statusCode >= 300 && d.statusCode < 400)) pendingHeaders.delete(d.requestId);
       if (d.tabId < 0) return undefined; // requisições sem aba (service workers, a própria extensão)
       if (d.type === 'main_frame') void clearMedia(d.tabId); // navegou: lista da página anterior não vale mais
       const item = mediaFromResponse(d, sent); // main_frame também: aba aberta direto num .mp4

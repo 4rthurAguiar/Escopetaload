@@ -79,6 +79,25 @@ it('mídia já marcada envia a URL atual e os headers capturados', async () => {
   const msg = sendMessage.mock.calls[0][0] as StartMessage;
   expect(msg.url).toBe(sniffed.url);
   expect(msg.headers).toEqual(sniffed.headers);
+  expect(msg.directMedia).toBe(true); // stream do sniffer: backend usa só o extrator genérico
+});
+
+it('escolher o stream analisa DRM com direct_media; URL digitada volta a ser página', async () => {
+  const fetchMock = fetch as unknown as ReturnType<typeof vi.fn>;
+  fetchMock.mockClear();
+  const radio = (elements['media-list'].children[0] as FakeElement).children[0] as FakeElement;
+  radio.dispatch('change');
+  await vi.waitFor(() => expect(fetchMock).toHaveBeenCalled());
+  const [url, init] = fetchMock.mock.calls[0];
+  expect(String(url)).toMatch(/\/api\/probe$/);
+  expect(JSON.parse(init.body)).toMatchObject({ url: sniffed.url, headers: sniffed.headers, direct_media: true });
+
+  elements.url.value = 'https://site.com/pagina-do-video';
+  elements.url.dispatch('input');
+  sendMessage.mockClear();
+  elements.download.dispatch('click');
+  const msg = sendMessage.mock.calls[0][0] as StartMessage;
+  expect([msg.url, msg.headers, msg.directMedia]).toEqual(['https://site.com/pagina-do-video', undefined, false]);
 });
 
 it('download recusado por DRM mostra o aviso, e some no próximo download', () => {

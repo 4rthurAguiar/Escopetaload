@@ -16,7 +16,8 @@ import jobs
 VALID_URL = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
 
 
-def fake_download(self, url, quality="best", cookies_netscape=None, start_time=None, end_time=None, headers=None):
+def fake_download(self, url, quality="best", cookies_netscape=None, start_time=None, end_time=None, headers=None,
+                  direct_media=False):
     """Substitui o yt-dlp: reporta progresso e grava um arquivo no diretório do job."""
     self.progress_callback(50.0, "Baixando [MP4]: 50.0%")
     path = os.path.join(self.output_dir, "Teste [dQw4w9WgXcQ].mp4")
@@ -114,7 +115,8 @@ class TestApi(unittest.TestCase):
     def test_delete_cancels_running_job_and_cleans_dir(self):
         started, release = threading.Event(), threading.Event()
 
-        def slow_download(self, url, quality="best", cookies_netscape=None, start_time=None, end_time=None, headers=None):
+        def slow_download(self, url, quality="best", cookies_netscape=None, start_time=None, end_time=None, headers=None,
+                          direct_media=False):
             started.set()
             release.wait(5)
             self.progress_callback(10.0, "Baixando")  # dispara Cancelled
@@ -166,13 +168,30 @@ class TestApi(unittest.TestCase):
                                  400, headers)
             self.assertEqual(self.client.post("/api/downloads", json={"url": VALID_URL}).status_code, 202)
         self.assertEqual([a[5] for a in seen], [{"Referer": "https://site.com/", "User-Agent": "Mozilla/5.0"}, None])
+        self.assertEqual([a[6] for a in seen], [False, False])
+
+    def test_direct_media_reaches_job_and_probe(self):
+        app_module.probe_cache.clear()
+        seen = []
+        stream = "https://www.udemy.com/assets/12345/files/playlist.m3u8?token=x"
+        with patch.object(jobs, "create", lambda *a: seen.append(a) or jobs.Job(id="x", dir="")), \
+                patch("validators.is_public_host", return_value=True):
+            self.client.post("/api/downloads", json={"url": stream, "direct_media": True})
+            self.assertEqual(seen[0][6], True)
+            with patch.object(app_module, "probe", return_value={"has_drm": False, "formats": [{"format_id": "hls"}]}) as probe:
+                self.client.post("/api/probe", json={"url": stream})
+                self.client.post("/api/probe", json={"url": stream, "direct_media": True})
+                self.client.post("/api/probe", json={"url": stream, "direct_media": True})
+                # cache separa página x stream direto: 2 análises para 3 chamadas
+                self.assertEqual([c.args[3] for c in probe.call_args_list], [False, True])
+        app_module.probe_cache.clear()
 
     @patch.object(jobs.VideoDownloader, "download", autospec=True)
     def test_headers_reach_the_downloader(self, download):
         download.side_effect = lambda self, *a: fake_download(self, *a)
         job_id = self.client.post("/api/downloads", json={"url": VALID_URL, "headers": {"Origin": "https://site.com"}}).json()["job_id"]
         self.assertEqual(read_events(self.client, job_id)[-1]["status"], "completed")
-        self.assertEqual(download.call_args.args[-1], {"Origin": "https://site.com"})
+        self.assertEqual(download.call_args.args[-2:], ({"Origin": "https://site.com"}, False))
 
     def test_probe_returns_metadata_and_caches(self):
         app_module.probe_cache.clear()
@@ -185,7 +204,7 @@ class TestApi(unittest.TestCase):
             self.assertEqual(probe.call_count, 1)
             # headers/cookies diferentes não reaproveitam o cache
             self.client.post("/api/probe", json={"url": VALID_URL, "headers": {"Referer": "https://site.com/"}})
-            self.assertEqual(probe.call_args.args, (VALID_URL, None, {"Referer": "https://site.com/"}))
+            self.assertEqual(probe.call_args.args, (VALID_URL, None, {"Referer": "https://site.com/"}, False))
             self.assertEqual(probe.call_count, 2)
             # expirado: consulta de novo
             with patch.object(app_module.time, "monotonic", return_value=app_module.time.monotonic() + 61):

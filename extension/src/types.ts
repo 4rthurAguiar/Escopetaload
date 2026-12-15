@@ -29,6 +29,8 @@ export interface StartMessage {
   endTime?: number;
   /** Referer/Origin/User-Agent capturados pelo sniffer, para streams diretos. */
   headers?: Record<string, string>;
+  /** URL de stream do sniffer (não de página): o backend usa só o extrator genérico do yt-dlp. */
+  directMedia?: boolean;
 }
 
 /** Mídia capturada pelo sniffer numa aba (chrome.storage.session, chave "media_<tabId>"). */

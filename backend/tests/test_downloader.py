@@ -121,6 +121,49 @@ class TestVideoDownloader(unittest.TestCase):
         list(dl._get_options("best", None, 10, None)["download_ranges"]({"id": "x"}, None))
         self.assertEqual(dl.target_duration, 0.0)
 
+    def test_direct_media_uses_only_generic_extractor(self):
+        dl = VideoDownloader(output_dir="out")
+        self.assertNotIn("allowed_extractors", dl._get_options("best"))
+        opts = dl._get_options("best", "c.txt", 5, 12, None, {"Referer": "https://site.com/"}, True)
+        self.assertEqual(opts["allowed_extractors"], ["generic"])
+        # cookies, headers e recorte continuam valendo com o extrator genérico
+        self.assertEqual((opts["cookiefile"], opts["http_headers"]), ("c.txt", {"Referer": "https://site.com/"}))
+        self.assertIn("download_ranges", opts)
+
+        # yt-dlp de verdade: sem a restrição o udemy:course sequestra a URL do .m3u8 (id="assets")
+        import yt_dlp
+        url = "https://www.udemy.com/assets/12345/files/playlist.m3u8?token=x"
+
+        def matching(extra):
+            with yt_dlp.YoutubeDL({"quiet": True, **extra}) as ydl:
+                return [ie.IE_NAME for ie in ydl._ies.values() if ie.suitable(url)]
+
+        self.assertIn("udemy:course", matching({}))
+        self.assertEqual(matching({"allowed_extractors": opts["allowed_extractors"]}), ["generic"])
+
+    @patch("yt_dlp.YoutubeDL")
+    def test_probe_direct_media_and_download_forward_flag(self, mock_ydl_class):
+        seen = {}
+        fake_ydl(mock_ydl_class, info={"title": "x", "formats": []}, seen=seen)
+        probe("https://cdn.s.com/master.m3u8", direct_media=True)
+        self.assertEqual(seen["opts"]["allowed_extractors"], ["generic"])
+        probe("https://cdn.s.com/pagina")
+        self.assertNotIn("allowed_extractors", seen["opts"])
+        # DRM continua recusado com o extrator genérico
+        fake_ydl(mock_ydl_class, error=Exception("ERROR: [generic] master: This video is DRM protected"), seen=seen)
+        self.assertIs(probe("https://cdn.s.com/master.m3u8", direct_media=True)["has_drm"], True)
+        with self.assertRaisesRegex(RuntimeError, "protegido por DRM"):
+            VideoDownloader("out").download("https://cdn.s.com/master.m3u8", direct_media=True)
+        self.assertEqual(seen["opts"]["allowed_extractors"], ["generic"])
+
+    @patch("yt_dlp.YoutubeDL")
+    def test_spalla_ignores_direct_media(self, mock_ydl_class):
+        seen = {}
+        fake_ydl(mock_ydl_class, info={"title": "playlist", "formats": [{"format_id": "hls"}]}, seen=seen)
+        with fake_spalla():
+            probe(SPALLA_URL, direct_media=True)
+        self.assertNotIn("allowed_extractors", seen["opts"])
+
     def test_headers_option(self):
         dl = VideoDownloader(output_dir="out")
         self.assertNotIn("http_headers", dl._get_options("best"))

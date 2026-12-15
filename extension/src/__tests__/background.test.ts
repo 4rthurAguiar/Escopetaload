@@ -174,7 +174,33 @@ describe('background: sniffer de mídias', () => {
     const headers = { Referer: 'https://site.com/', Origin: 'https://site.com' };
     listener({ type: 'start', url: 'https://cdn.site.com/v.m3u8', quality: 'best', useCookies: true, headers });
     await vi.waitFor(() => expect(state?.status).toBe('error'));
-    // cookies só existem para YouTube/Instagram: URL genérica não manda cookies_netscape
+    // sem a permissão "cookies" (chrome.cookies ausente) não vai cookies_netscape; página não manda direct_media
     expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({ url: 'https://cdn.site.com/v.m3u8', quality: 'best', headers });
+  });
+
+  it('stream do sniffer vai com direct_media', async () => {
+    fetchMock.mockResolvedValueOnce(new Response('{"detail":"parou aqui"}', { status: 400 }));
+    listener({ type: 'start', url: 'https://cdn.site.com/v.m3u8', quality: 'best', useCookies: false, directMedia: true });
+    await vi.waitFor(() => expect(state?.status).toBe('error'));
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({ url: 'https://cdn.site.com/v.m3u8', quality: 'best', direct_media: true });
+  });
+
+  it('redirect 302 → 200 lista só a URL final, com os headers reais da requisição', async () => {
+    const sent = [{ name: 'Referer', value: 'https://www.site.com/curso/aula/3' }, { name: 'Origin', value: 'https://www.site.com' }];
+    onSend({ tabId: 1, requestId: 'r9', requestHeaders: sent });
+    onHeaders({ tabId: 1, requestId: 'r9', statusCode: 302, type: 'xmlhttprequest', url: 'https://www.site.com/assets/9/index.m3u8',
+      initiator: 'https://www.site.com', responseHeaders: [{ name: 'Location', value: 'https://cdn.site.com/9/index.m3u8' }] });
+    expect(pendingHeaders.has('r9')).toBe(true); // o 200 final ainda vai precisar deles
+    onHeaders({ tabId: 1, requestId: 'r9', statusCode: 200, type: 'xmlhttprequest', url: 'https://cdn.site.com/9/index.m3u8',
+      initiator: 'https://www.site.com', responseHeaders: [] });
+    expect(pendingHeaders.has('r9')).toBe(false);
+    await vi.waitFor(() => expect(stored(1)).toEqual(['https://cdn.site.com/9/index.m3u8']));
+    const [item] = session.media_1 as { headers: Record<string, string> }[];
+    expect(item.headers).toMatchObject({ Referer: 'https://www.site.com/curso/aula/3', Origin: 'https://www.site.com' });
+
+    onSend({ tabId: 1, requestId: 'r10' });
+    onHeaders({ tabId: 1, requestId: 'r10', statusCode: 307, type: 'media', url: 'https://www.site.com/v.mp4', responseHeaders: [] });
+    onError({ requestId: 'r10' }); // redirect que falhou: limpa no erro
+    expect(pendingHeaders.size).toBe(0);
   });
 });

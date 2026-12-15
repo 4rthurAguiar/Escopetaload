@@ -110,6 +110,14 @@ describe('mediaFromResponse', () => {
     expect(pickSentHeaders(undefined)).toEqual({});
   });
 
+  it.each([301, 302, 307, 308, 403, 404, 500])('ignora resposta %i (redirect ou erro)', (statusCode) => {
+    expect(mediaFromResponse({ ...res('https://www.site.com/assets/1/index.m3u8'), statusCode })).toBeNull();
+  });
+
+  it.each([200, 206, undefined])('aceita resposta %s', (statusCode) => {
+    expect(mediaFromResponse({ ...res('https://cdn.site.com/1/index.m3u8'), statusCode })?.ext).toBe('m3u8');
+  });
+
   it('usa o total do Content-Range em respostas parciais e dispensa initiator não-http', () => {
     const item = mediaFromResponse(
       res('https://cdn.site.com/v.mp4', { 'Content-Length': '100', 'Content-Range': 'bytes 0-99/5000' }, 'chrome-extension://x'),

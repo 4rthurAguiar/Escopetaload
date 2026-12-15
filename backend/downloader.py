@@ -147,7 +147,17 @@ def resolve_spalla(
     return hls, meta, headers
 
 
-def probe(url: str, cookies_netscape: Optional[str] = None, headers: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
+# Stream direto capturado pelo sniffer: extratores de página com regex amplo (ex.: udemy:course casa qualquer
+# udemy.com/<x>) tratariam a URL do .m3u8 como página e falhariam; o genérico lê HLS/DASH/MP4 e marca DRM
+GENERIC_ONLY = {"allowed_extractors": ["generic"]}
+
+
+def probe(
+    url: str,
+    cookies_netscape: Optional[str] = None,
+    headers: Optional[Dict[str, str]] = None,
+    direct_media: bool = False,
+) -> Dict[str, Any]:
     """Extrai os metadados da URL sem baixar nada."""
     spalla = resolve_spalla(url, headers)
     if spalla:
@@ -168,6 +178,8 @@ def probe(url: str, cookies_netscape: Optional[str] = None, headers: Optional[Di
         opts["cookiefile"] = cookiefile
     if headers:
         opts["http_headers"] = headers
+    if direct_media and not spalla:
+        opts.update(GENERIC_ONLY)
     try:
         with yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(url, download=False) or {}
@@ -281,6 +293,7 @@ class VideoDownloader:
         end_time: Optional[float] = None,
         progress_file: Optional[str] = None,
         headers: Optional[Dict[str, str]] = None,
+        direct_media: bool = False,
     ) -> Dict[str, Any]:
         """Gera o dicionário de opções para o YoutubeDL."""
         clip = start_time is not None or end_time is not None
@@ -327,6 +340,9 @@ class VideoDownloader:
             # Referer/Origin/User-Agent capturados pelo sniffer: CDNs de streams diretos costumam exigi-los
             ydl_opts["http_headers"] = headers
 
+        if direct_media:
+            ydl_opts.update(GENERIC_ONLY)
+
         if clip:
             ranges = yt_dlp.utils.download_range_func(None, [(start, end)])
 
@@ -360,6 +376,7 @@ class VideoDownloader:
         start_time: Optional[float] = None,
         end_time: Optional[float] = None,
         headers: Optional[Dict[str, str]] = None,
+        direct_media: bool = False,
     ) -> Dict[str, str]:
         """
         Executa o download do vídeo a partir da URL (inteiro ou só o trecho start_time..end_time, em segundos).
@@ -388,7 +405,9 @@ class VideoDownloader:
             watcher = threading.Thread(target=self._watch_progress, args=(progress_file, stop), daemon=True)
 
         try:
-            opts = self._get_options(quality, cookiefile, start_time, end_time, progress_file, headers)
+            opts = self._get_options(
+                quality, cookiefile, start_time, end_time, progress_file, headers, direct_media and not spalla
+            )
             if watcher:
                 watcher.start()
             with yt_dlp.YoutubeDL(opts) as ydl:

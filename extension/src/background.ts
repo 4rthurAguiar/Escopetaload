@@ -39,7 +39,7 @@ async function errorDetail(res: Response): Promise<string> {
   return `HTTP ${res.status}`;
 }
 
-async function run({ url, quality, useCookies, startTime, endTime, headers }: StartMessage): Promise<void> {
+async function run({ url, quality, useCookies, startTime, endTime, headers, directMedia }: StartMessage): Promise<void> {
   const base = await getBackendUrl();
   let jobId: string | undefined;
 
@@ -59,7 +59,9 @@ async function run({ url, quality, useCookies, startTime, endTime, headers }: St
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       // JSON.stringify omite campos undefined: start_time/end_time só vão quando definidos
-      body: JSON.stringify({ url, quality, cookies_netscape, start_time: startTime, end_time: endTime, headers }),
+      body: JSON.stringify({
+        url, quality, cookies_netscape, start_time: startTime, end_time: endTime, headers, direct_media: directMedia || undefined,
+      }),
     });
     if (!created.ok) throw new Error(await errorDetail(created));
     jobId = (await created.json()).job_id as string;

@@ -70,12 +70,15 @@ class DownloadRequest(BaseModel):
     end_time: Optional[float] = None
     # Referer/Origin/User-Agent capturados pelo sniffer da extensão
     headers: Optional[Dict[str, str]] = None
+    # URL de stream (.m3u8/.mpd/.mp4...) do sniffer, não de página: só o extrator genérico do yt-dlp
+    direct_media: bool = False
 
 
 class ProbeRequest(BaseModel):
     url: str = Field(max_length=MAX_URL_LENGTH)
     cookies_netscape: Optional[str] = Field(None, max_length=1_000_000)
     headers: Optional[Dict[str, str]] = None
+    direct_media: bool = False
 
 
 # Chave inclui cookies (só o hash) e headers: logado o resultado muda; valor = (expira_em, resultado)
@@ -135,20 +138,20 @@ def create_download(req: DownloadRequest):
         raise HTTPException(400, "O tempo final deve ser maior que o tempo inicial.")
     if (start is not None or end is not None) and not get_ffmpeg_path():
         raise HTTPException(400, "Recorte de trecho requer FFmpeg instalado.")
-    return {"job_id": jobs.create(url, req.quality, req.cookies_netscape, start, end, headers).id}
+    return {"job_id": jobs.create(url, req.quality, req.cookies_netscape, start, end, headers, req.direct_media).id}
 
 
 @app.post("/api/probe")
 def probe_media(req: ProbeRequest):
     url, headers = clean_request(req.url, req.headers)
     cookies = req.cookies_netscape
-    key = (url, hashlib.sha256(cookies.encode("utf-8")).digest() if cookies else None, tuple(sorted((headers or {}).items())))
+    key = (url, hashlib.sha256(cookies.encode("utf-8")).digest() if cookies else None, tuple(sorted((headers or {}).items())), req.direct_media)
     now = time.monotonic()
     purge_probe_cache(now)
     if key in probe_cache:
         return probe_cache[key][1]
     try:
-        result = probe(url, req.cookies_netscape, headers)
+        result = probe(url, req.cookies_netscape, headers, req.direct_media)
     except Exception as exc:
         raise HTTPException(422, jobs.ANSI_RE.sub("", str(exc)).strip() or "Não foi possível analisar a URL.")
     # Resultado vazio não fica em cache: "Recarregar detecção" precisa poder tentar de novo na hora

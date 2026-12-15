@@ -168,7 +168,7 @@ class TestApi(unittest.TestCase):
 
     def test_probe_returns_metadata_and_caches(self):
         app_module.probe_cache.clear()
-        result = {"title": "Teste", "has_drm": False, "formats": []}
+        result = {"title": "Teste", "has_drm": False, "formats": [{"format_id": "mp4"}]}
         with patch.object(app_module, "probe", return_value=result) as probe:
             first = self.client.post("/api/probe", json={"url": VALID_URL})
             second = self.client.post("/api/probe", json={"url": VALID_URL})
@@ -183,6 +183,35 @@ class TestApi(unittest.TestCase):
             with patch.object(app_module.time, "monotonic", return_value=app_module.time.monotonic() + 61):
                 self.client.post("/api/probe", json={"url": VALID_URL})
             self.assertEqual(probe.call_count, 3)
+        app_module.probe_cache.clear()
+
+    def test_probe_cache_hashes_cookies_and_skips_empty(self):
+        app_module.probe_cache.clear()
+        empty = {"title": None, "has_drm": False, "formats": []}
+        with patch.object(app_module, "probe", return_value=empty) as probe:
+            self.client.post("/api/probe", json={"url": VALID_URL})
+            self.client.post("/api/probe", json={"url": VALID_URL})
+            self.assertEqual(probe.call_count, 2)  # vazio não entra no cache
+            self.assertEqual(app_module.probe_cache, {})
+        drm = {"title": "Filme", "has_drm": True, "formats": []}
+        with patch.object(app_module, "probe", return_value=drm):
+            self.client.post("/api/probe", json={"url": VALID_URL, "cookies_netscape": "SEGREDO-DO-COOKIE"})
+        [key] = app_module.probe_cache
+        self.assertNotIn("SEGREDO-DO-COOKIE", repr(key))
+        self.assertEqual(len(key[1]), 32)  # sha256
+        app_module.probe_cache.clear()
+
+    @patch.object(app_module, "SWEEP_SECONDS", 0.01)
+    def test_sweep_purges_expired_probe_cache(self):
+        app_module.probe_cache.clear()
+        with TestClient(app_module.app):  # o with roda o lifespan (e o sweep)
+            app_module.probe_cache[("velho",)] = (0.0, {})
+            app_module.probe_cache[("novo",)] = (app_module.time.monotonic() + 60, {})
+            for _ in range(100):
+                if ("velho",) not in app_module.probe_cache:
+                    break
+                threading.Event().wait(0.02)
+            self.assertEqual(list(app_module.probe_cache), [("novo",)])
         app_module.probe_cache.clear()
 
     def test_probe_validation_and_errors(self):

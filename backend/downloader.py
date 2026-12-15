@@ -4,13 +4,24 @@ Adaptado de meu_video_downloader/src/core/downloader.py, sem winreg, PyInstaller
 leitura de cookies do navegador no disco: cookies chegam opcionalmente em formato Netscape.
 """
 
+import json
 import os
+import re
 import shutil
 import tempfile
 import threading
+import urllib.error
+import urllib.request
 from typing import Any, Callable, Dict, Optional, Tuple
+from urllib.parse import parse_qs, urlencode, urlparse
 
 import yt_dlp
+from yt_dlp.utils.networking import std_headers
+
+from validators import is_valid_url
+
+SPALLA_REFERER = "https://beyond.spalla.io/"
+UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.IGNORECASE)
 
 
 def format_clip_time(seconds: float) -> str:
@@ -56,7 +67,8 @@ def write_cookiefile(cookies_netscape: Optional[str]) -> Optional[str]:
 
 def summarize_info(info: Dict[str, Any]) -> Dict[str, Any]:
     """Reduz o info_dict do yt-dlp ao que o popup mostra (o original tem centenas de campos)."""
-    formats = info.get("formats") or []
+    # Vídeo único (ex.: .mp4 direto) vem com a URL no topo e sem lista de formatos
+    formats = info.get("formats") or ([info] if info.get("url") else [])
     return {
         "title": info.get("title"),
         "thumbnail": info.get("thumbnail"),
@@ -81,14 +93,71 @@ def summarize_info(info: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def spalla_video_id(url: str) -> Optional[str]:
+    """ID do vídeo se a URL for o player https://beyond.spalla.io/player/?video=<uuid>, senão None."""
+    parsed = urlparse(url.strip())
+    if parsed.scheme != "https" or parsed.hostname != "beyond.spalla.io" or parsed.path.rstrip("/") != "/player":
+        return None
+    video = parse_qs(parsed.query).get("video", [])
+    return video[0].lower() if len(video) == 1 and UUID_RE.match(video[0]) else None
+
+
+def resolve_spalla(
+    url: str, headers: Optional[Dict[str, str]] = None
+) -> Optional[Tuple[str, Dict[str, Any], Dict[str, str]]]:
+    """
+    O og:video da página do player Spalla tem token falso (sjwt=og, HTTP 403): pede à API pública do player o
+    token assinado e a CDN, como o próprio player faz. Devolve (url_hls, {title, duration}, headers) ou None.
+    """
+    video_id = spalla_video_id(url)
+    if not video_id:
+        return None
+    headers = {"Referer": SPALLA_REFERER, **(headers or {})}
+
+    def get_json(path: str) -> Dict[str, Any]:
+        request = urllib.request.Request(f"https://beyond.spalla.io{path}", headers={
+            "User-Agent": headers.get("User-Agent") or std_headers["User-Agent"], "Referer": headers["Referer"]})
+        try:
+            with urllib.request.urlopen(request, timeout=10) as resp:
+                data = json.load(resp)
+        except urllib.error.HTTPError as exc:
+            raise RuntimeError(f"A API da Spalla respondeu HTTP {exc.code}: vídeo inexistente ou indisponível.") from exc
+        return data if isinstance(data, dict) else {}
+
+    auth = get_json(f"/cache/auth/{video_id}?{urlencode({'video': video_id})}")
+    if auth.get("gated"):
+        raise RuntimeError("Este vídeo da Spalla tem acesso restrito (gated): o EscopetaLoad não contorna isso.")
+    uid = auth.get("uid")
+    config = get_json(f"/cache/config/{video_id}?{urlencode({'uid': uid})}") if isinstance(uid, str) else {}
+    token = config.get("lm_live_jwt_token")
+    cdns = [c for c in config.get("lm_live_cdns") or [] if isinstance(c, dict) and isinstance(c.get("URL"), str)]
+    cdns.sort(key=lambda c: c.get("Nome") != config.get("lm_live_cdn_inicial"))  # a CDN inicial primeiro
+    # A CDN vem de resposta externa: mesma proteção contra SSRF das URLs do usuário
+    cdn = next((c["URL"] for c in cdns if c["URL"].startswith("https://") and is_valid_url(c["URL"])), None)
+    if not isinstance(uid, str) or not isinstance(token, str) or not token or not cdn:
+        raise RuntimeError("A Spalla não devolveu token ou CDN para este vídeo.")
+
+    hls = f"{cdn.rstrip('/')}/{video_id}/playlist.m3u8?{urlencode({'sjwt': token, 'uid': uid})}"
+    title = re.sub(r"\.mp4$", "", str(config.get("lm_live_nome") or ""), flags=re.IGNORECASE).strip()
+    duration = config.get("sp_duracao")
+    meta = {"id": video_id, "title": title or None, "duration": duration if isinstance(duration, (int, float)) else None}
+    return hls, meta, headers
+
+
 def probe(url: str, cookies_netscape: Optional[str] = None, headers: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
     """Extrai os metadados da URL sem baixar nada."""
+    spalla = resolve_spalla(url, headers)
+    if spalla:
+        url, _, headers = spalla
     cookiefile = write_cookiefile(cookies_netscape)
     opts: Dict[str, Any] = {
         "quiet": True,
         "no_warnings": True,
         "noplaylist": True,
         "extract_flat": False,
+        # Canal ou playlist do YouTube: só o primeiro item, senão o popup trava raspando centenas de vídeos
+        "playlist_items": "1",
+        "socket_timeout": 15,
         # Vídeo só com DRM vira aviso em vez de erro: o info volta com _has_drm para o popup avisar
         "ignore_no_formats_error": True,
     }
@@ -99,13 +168,17 @@ def probe(url: str, cookies_netscape: Optional[str] = None, headers: Optional[Di
     try:
         with yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(url, download=False) or {}
+            # Dentro do with: entries pode ser preguiçoso e ainda precisar do ydl (e do cookiefile)
+            # shortcut: página com vários vídeos mostra só o primeiro; listar todos quando o popup tiver seletor (Fase 2)
+            if info.get("_type") == "playlist" and info.get("entries"):
+                info = next((e for e in info["entries"] if e), {})
     finally:
         if cookiefile:
             os.remove(cookiefile)
-    # shortcut: página com vários vídeos mostra só o primeiro; listar todos quando o popup tiver seletor (Fase 2)
-    if info.get("_type") == "playlist" and info.get("entries"):
-        info = next((e for e in info["entries"] if e), {})
-    return summarize_info(info)
+    result = summarize_info(info)
+    if spalla:
+        result.update({k: v for k, v in spalla[1].items() if k != "id" and v is not None})
+    return result
 
 
 class VideoDownloader:
@@ -294,6 +367,9 @@ class VideoDownloader:
             else:
                 self.progress_callback(0.0, "Iniciando conexão e obtendo informações...")
 
+        spalla = resolve_spalla(url, headers)
+        if spalla:
+            url, _, headers = spalla
         cookiefile = write_cookiefile(cookies_netscape)
 
         # O yt-dlp não emite progresso enquanto o FFmpeg corta: lemos o `-progress` do FFmpeg numa thread
@@ -309,7 +385,13 @@ class VideoDownloader:
             if watcher:
                 watcher.start()
             with yt_dlp.YoutubeDL(opts) as ydl:
-                info = ydl.extract_info(url, download=True)
+                if spalla:
+                    # A playlist HLS se chama "playlist": título/duração reais entram antes do download (nome e recorte)
+                    info = ydl.extract_info(url, download=False, process=False)
+                    info.update({k: v for k, v in spalla[1].items() if v is not None})
+                    info = ydl.process_ie_result(info, download=True)
+                else:
+                    info = ydl.extract_info(url, download=True)
         finally:
             stop.set()
             if watcher and watcher.is_alive():

@@ -99,10 +99,20 @@ describe('background: sniffer de mídias', () => {
     media(1, 'https://site.com/app.js');
     media(2, 'https://outro.com/v.webm');
     media(-1, 'https://cdn.site.com/sem-aba.mp4');
-    await vi.waitFor(() => expect(stored(2)).toHaveLength(1));
-    expect(badge).toBe('2');
-    expect(stored(1)).toEqual(['https://cdn.site.com/a/master.m3u8?token=1', 'https://cdn.site.com/b/video.mp4']);
-    expect(stored(2)).toEqual(['https://outro.com/v.webm']);
+    media(1, 'https://portal.edu.br/aula', 'sub_frame'); // iframe comum não entra
+    media(2, 'https://beyond.spalla.io/player/?video=01a155f9-02dc-714d-837d-9749fbfbc8fb', 'sub_frame');
+    media(1, 'https://cdn.site.com/play.mp4?id=1');
+    media(1, 'https://cdn.site.com/play.mp4?id=2'); // id diferente: outra mídia
+    await vi.waitFor(() => expect(stored(1)).toHaveLength(4));
+    expect(badge).toBe('4');
+    // repetida troca pela mais recente (token novo) sem sair do lugar
+    expect(stored(1)).toEqual([
+      'https://cdn.site.com/a/master.m3u8?token=2',
+      'https://cdn.site.com/b/video.mp4',
+      'https://cdn.site.com/play.mp4?id=1',
+      'https://cdn.site.com/play.mp4?id=2',
+    ]);
+    expect(stored(2)).toEqual(['https://outro.com/v.webm', 'https://beyond.spalla.io/player/?video=01a155f9-02dc-714d-837d-9749fbfbc8fb']);
 
     media(1, 'https://site.com/outra-pagina', 'main_frame');
     await vi.waitFor(() => expect(badge).toBe(''));

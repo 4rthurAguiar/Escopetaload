@@ -1,5 +1,5 @@
 import { getCookiesNetscape } from '../cookies';
-import { getMedia } from '../sniffer';
+import { getMedia, sameMedia } from '../sniffer';
 import { formatTime, parseTime, validateRange } from '../time';
 import { isInstagramUrl, isValidUrl, isYoutubeUrl } from '../validators';
 import {
@@ -44,6 +44,7 @@ let tabId: number | undefined;
 let pageUrl = '';
 let probe: ProbeResult | null | undefined; // undefined = analisando; null = sem resultado
 let selectedHeaders: Record<string, string> | undefined;
+let probeSeq = 0; // só a análise mais recente pode atualizar a tela
 
 /** Lista a página (se o yt-dlp achou formatos) e as mídias que o sniffer capturou nesta aba. */
 async function renderMedia(): Promise<void> {
@@ -62,7 +63,12 @@ async function renderMedia(): Promise<void> {
       const input = document.createElement('input');
       input.type = 'radio';
       input.name = 'media';
-      input.checked = choice.url === urlInput.value.trim();
+      input.checked = sameMedia(choice.url, urlInput.value.trim());
+      if (input.checked) {
+        // Já marcada (aba aberta direto no .m3u8, token renovado): URL e headers seguem a mídia capturada
+        urlInput.value = choice.url;
+        selectedHeaders = choice.headers;
+      }
       input.addEventListener('change', () => {
         urlInput.value = choice.url;
         selectedHeaders = choice.headers;
@@ -79,8 +85,10 @@ async function renderMedia(): Promise<void> {
 }
 
 async function runProbe(): Promise<void> {
+  const seq = ++probeSeq;
   probe = undefined;
   void renderMedia();
+  let result: ProbeResult | null = null;
   try {
     const res = await fetch(`${await getBackendUrl()}/api/probe`, {
       method: 'POST',
@@ -88,10 +96,12 @@ async function runProbe(): Promise<void> {
       body: JSON.stringify({ url: pageUrl, cookies_netscape: useCookies.checked ? await getCookiesNetscape(pageUrl) : undefined }),
       signal: AbortSignal.timeout(30000),
     });
-    probe = res.ok ? await res.json() : null;
+    if (res.ok) result = await res.json();
   } catch {
-    probe = null; // backend offline ou yt-dlp demorou demais: o sniffer ainda pode ter achado algo
+    // backend offline ou yt-dlp demorou demais: o sniffer ainda pode ter achado algo
   }
+  if (seq !== probeSeq) return;
+  probe = result;
   await renderMedia();
 }
 
@@ -165,10 +175,11 @@ urlInput.addEventListener('input', () => {
   void renderMedia();
 });
 
-redetect.addEventListener('click', () => {
+redetect.addEventListener('click', async () => {
   if (tabId === undefined) return;
-  // Recarregar refaz as requisições de mídia; o sniffer limpa a lista antiga na navegação
-  void chrome.tabs.reload(tabId);
+  // Recarregar refaz as requisições de mídia; o sniffer limpa a lista antiga na navegação.
+  // O backend não guarda análise vazia em cache, então a nova análise roda de verdade.
+  await chrome.tabs.reload(tabId);
   if (pageUrl) void runProbe();
 });
 

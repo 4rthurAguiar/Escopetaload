@@ -1,0 +1,81 @@
+import { expect, it, vi } from 'vitest';
+import type { MediaItem, StartMessage } from '../types';
+
+// DOM mínimo (sem jsdom): só o que popup.ts usa
+class FakeElement {
+  value = '';
+  checked = false;
+  hidden = false;
+  disabled = false;
+  textContent = '';
+  className = '';
+  type = '';
+  name = '';
+  title = '';
+  style: Record<string, string> = {};
+  dataset: Record<string, string> = {};
+  children: (FakeElement | string)[] = [];
+  listeners: Record<string, ((e: unknown) => unknown)[]> = {};
+  get parentElement() {
+    return new FakeElement();
+  }
+  addEventListener(type: string, fn: (e: unknown) => unknown) {
+    (this.listeners[type] ??= []).push(fn);
+  }
+  dispatch(type: string) {
+    this.listeners[type]?.forEach((fn) => fn({ preventDefault() {} }));
+  }
+  setAttribute() {}
+  setCustomValidity() {}
+  reportValidity() {}
+  querySelectorAll() {
+    return [];
+  }
+  replaceChildren(...children: FakeElement[]) {
+    this.children = children;
+  }
+  append(...children: (FakeElement | string)[]) {
+    this.children.push(...children);
+  }
+}
+
+const elements: Record<string, FakeElement> = {};
+vi.stubGlobal('document', {
+  getElementById: (id: string) => (elements[id] ??= new FakeElement()),
+  querySelector: () => null,
+  querySelectorAll: () => [],
+  createElement: () => new FakeElement(),
+});
+
+// Aba aberta direto numa playlist; o sniffer guardou a mesma mídia com token novo e os headers do site
+const tabUrl = 'https://cdn.site.com/hls/master.m3u8?token=1';
+const sniffed: MediaItem = {
+  url: 'https://cdn.site.com/hls/master.m3u8?token=2',
+  ext: 'm3u8',
+  headers: { Referer: 'https://site.com/', Origin: 'https://site.com' },
+};
+const sendMessage = vi.fn();
+vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new TypeError('Failed to fetch'))); // backend offline
+vi.stubGlobal('chrome', {
+  storage: {
+    local: { get: async () => ({}), set: async () => {} },
+    session: {
+      get: async (key: string) => (key === 'media_7' ? { media_7: [sniffed] } : {}),
+      onChanged: { addListener: () => {} },
+    },
+  },
+  tabs: { query: async () => [{ id: 7, url: tabUrl }], reload: async () => {} },
+  runtime: { sendMessage },
+});
+
+it('mídia já marcada envia a URL atual e os headers capturados', async () => {
+  await import('../popup/popup');
+  const radio = () => (elements['media-list'].children[0] as FakeElement | undefined)?.children[0] as FakeElement;
+  await vi.waitFor(() => expect(radio()?.checked).toBe(true));
+  expect(elements.url.value).toBe(sniffed.url);
+
+  elements.download.dispatch('click');
+  const msg = sendMessage.mock.calls[0][0] as StartMessage;
+  expect(msg.url).toBe(sniffed.url);
+  expect(msg.headers).toEqual(sniffed.headers);
+});

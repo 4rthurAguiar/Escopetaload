@@ -2,11 +2,34 @@
 Testes do VideoDownloader: opções por qualidade, noplaylist e ciclo de vida do arquivo de cookies.
 """
 
+import io
+import json
 import os
 import unittest
 from unittest.mock import MagicMock, patch
 
-from downloader import VideoDownloader, parse_ffmpeg_progress, probe
+from downloader import VideoDownloader, parse_ffmpeg_progress, probe, resolve_spalla, spalla_video_id, summarize_info
+
+SPALLA_ID = "01a155f9-02dc-714d-837d-9749fbfbc8fb"
+SPALLA_URL = f"https://beyond.spalla.io/player/?video={SPALLA_ID}"
+
+
+def fake_spalla(auth=None, config=None, seen=None):
+    """Simula a API pública do player Spalla (/cache/auth e /cache/config)."""
+    auth = {"status": "ok", "uid": "u-1", "gated": False, "type": "vod"} if auth is None else auth
+    config = {
+        "lm_live_nome": "Aula 1 - Revisão.mp4", "sp_duracao": 4004, "lm_live_jwt_token": "JWT.ASSINADO",
+        "lm_live_cdn_inicial": "Principal",
+        "lm_live_cdns": [{"Nome": "Outra", "URL": "https://93.184.216.35/vod/"},
+                         {"Nome": "Principal", "URL": "https://93.184.216.34/vod/"}],
+    } if config is None else config
+
+    def urlopen(request, timeout):
+        if seen is not None:
+            seen.append((request.full_url, dict(request.header_items()), timeout))
+        return io.BytesIO(json.dumps(auth if "/cache/auth/" in request.full_url else config).encode())
+
+    return patch("downloader.urllib.request.urlopen", side_effect=urlopen)
 
 
 def fake_ydl(mock_ydl_class, info=None, error=None, seen=None):
@@ -129,6 +152,7 @@ class TestVideoDownloader(unittest.TestCase):
         self.assertEqual(result["subtitles"], ["en", "pt"])
         self.assertNotIn("description", result)
         self.assertIs(seen["opts"]["ignore_no_formats_error"], True)
+        self.assertEqual((seen["opts"]["playlist_items"], seen["opts"]["socket_timeout"]), ("1", 15))
         self.assertEqual(seen["opts"]["http_headers"], {"Referer": "https://site.com/"})
         self.assertEqual(seen["cookies"], "# Netscape HTTP Cookie File\n")
         self.assertFalse(os.path.exists(seen["opts"]["cookiefile"]))
@@ -142,6 +166,130 @@ class TestVideoDownloader(unittest.TestCase):
         self.assertIs(probe("https://s.com/f")["has_drm"], True)
         fake_ydl(mock_ydl_class, info={"_type": "playlist", "entries": [None, {"title": "Primeiro"}, {"title": "2"}]})
         self.assertEqual(probe("https://s.com/lista")["title"], "Primeiro")
+
+    @patch("yt_dlp.YoutubeDL")
+    def test_probe_unwraps_lazy_playlist_inside_with(self, mock_ydl_class):
+        state = {"open": False}
+
+        def entries():
+            self.assertTrue(state["open"], "entries lido depois de fechar o YoutubeDL")
+            yield {"title": "Primeiro", "url": "https://cdn/1.mp4", "ext": "mp4"}
+
+        instance = MagicMock()
+        instance.__enter__.side_effect = lambda: state.update(open=True) or instance
+        instance.__exit__.side_effect = lambda *a: state.update(open=False)
+        instance.extract_info.return_value = {"_type": "playlist", "entries": entries()}
+        mock_ydl_class.return_value = instance
+        result = probe("https://s.com/canal")
+        self.assertEqual(result["title"], "Primeiro")
+        self.assertEqual(result["formats"][0]["ext"], "mp4")
+
+    def test_summarize_single_format(self):
+        result = summarize_info({"title": "v", "url": "https://cdn/v.mp4", "ext": "mp4", "format_id": "mp4"})
+        self.assertEqual([(f["format_id"], f["ext"]) for f in result["formats"]], [("mp4", "mp4")])
+        self.assertEqual(summarize_info({"title": "sem nada"})["formats"], [])
+
+    def test_spalla_video_id(self):
+        self.assertEqual(spalla_video_id(SPALLA_URL), SPALLA_ID)
+        self.assertEqual(spalla_video_id(f"https://beyond.spalla.io/player?video={SPALLA_ID.upper()}&x=1"), SPALLA_ID)
+        for url in (f"http://beyond.spalla.io/player/?video={SPALLA_ID}", f"https://evil.io/player/?video={SPALLA_ID}",
+                    "https://beyond.spalla.io/player/?video=../../x", f"https://beyond.spalla.io/outro/?video={SPALLA_ID}",
+                    f"https://beyond.spalla.io/player/?video={SPALLA_ID}&video={SPALLA_ID}", "https://youtu.be/x"):
+            self.assertIsNone(spalla_video_id(url), url)
+
+    def test_resolve_spalla(self):
+        seen = []
+        with fake_spalla(seen=seen):
+            hls, meta, headers = resolve_spalla(SPALLA_URL)
+        self.assertEqual(hls, f"https://93.184.216.34/vod/{SPALLA_ID}/playlist.m3u8?sjwt=JWT.ASSINADO&uid=u-1")
+        self.assertEqual(meta, {"id": SPALLA_ID, "title": "Aula 1 - Revisão", "duration": 4004})
+        self.assertEqual(headers, {"Referer": "https://beyond.spalla.io/"})
+        self.assertEqual([url for url, _, _ in seen], [
+            f"https://beyond.spalla.io/cache/auth/{SPALLA_ID}?video={SPALLA_ID}",
+            f"https://beyond.spalla.io/cache/config/{SPALLA_ID}?uid=u-1"])
+        self.assertTrue(all(timeout == 10 and h["Referer"] == "https://beyond.spalla.io/" for _, h, timeout in seen))
+        self.assertIsNone(resolve_spalla("https://youtu.be/dQw4w9WgXcQ"))
+
+    def test_resolve_spalla_keeps_given_referer(self):
+        seen = []
+        with fake_spalla(seen=seen):
+            _, _, headers = resolve_spalla(SPALLA_URL, {"Referer": "https://portal.edu/", "User-Agent": "UA"})
+        self.assertEqual(headers, {"Referer": "https://portal.edu/", "User-Agent": "UA"})
+        self.assertEqual((seen[0][1]["Referer"], seen[0][1]["User-agent"]), ("https://portal.edu/", "UA"))
+
+    def test_resolve_spalla_refuses_gated_missing_token_and_private_cdn(self):
+        with fake_spalla(auth={"uid": "u-1", "gated": True}), self.assertRaisesRegex(RuntimeError, "acesso restrito"):
+            resolve_spalla(SPALLA_URL)
+        with fake_spalla(config={"lm_live_cdns": [{"Nome": "A", "URL": "https://93.184.216.34/vod/"}]}), \
+                self.assertRaisesRegex(RuntimeError, "token ou CDN"):
+            resolve_spalla(SPALLA_URL)
+        private = {"lm_live_jwt_token": "t", "lm_live_cdns": [
+            {"Nome": "A", "URL": "https://127.0.0.1/vod/"}, {"Nome": "B", "URL": "http://169.254.169.254/"},
+            {"Nome": "C", "URL": "https://192.168.0.1/"}]}
+        with fake_spalla(config=private), self.assertRaisesRegex(RuntimeError, "token ou CDN"):
+            resolve_spalla(SPALLA_URL)
+        import urllib.error
+        not_found = urllib.error.HTTPError("u", 404, "Not Found", {}, None)
+        with patch("downloader.urllib.request.urlopen", side_effect=not_found), \
+                self.assertRaisesRegex(RuntimeError, "HTTP 404: vídeo inexistente"):
+            resolve_spalla(SPALLA_URL)
+
+    @patch("yt_dlp.YoutubeDL")
+    def test_probe_spalla_uses_resolved_hls_and_real_title(self, mock_ydl_class):
+        seen = {}
+
+        def build(opts):
+            instance = MagicMock()
+            instance.__enter__.return_value = instance
+
+            def extract_info(url, download):
+                seen["url"], seen["opts"] = url, opts
+                return {"title": "playlist", "formats": [{"format_id": "hls-720", "height": 720}]}
+
+            instance.extract_info.side_effect = extract_info
+            return instance
+
+        mock_ydl_class.side_effect = build
+        with fake_spalla():
+            result = probe(SPALLA_URL)
+        self.assertTrue(seen["url"].endswith("/playlist.m3u8?sjwt=JWT.ASSINADO&uid=u-1"))
+        self.assertEqual(seen["opts"]["http_headers"], {"Referer": "https://beyond.spalla.io/"})
+        self.assertEqual((result["title"], result["duration"], len(result["formats"])), ("Aula 1 - Revisão", 4004, 1))
+
+    @patch("downloader.get_ffmpeg_path", return_value="/usr/bin/ffmpeg")
+    @patch("yt_dlp.YoutubeDL")
+    def test_download_spalla_sets_title_before_download_and_keeps_clip(self, mock_ydl_class, _):
+        import tempfile
+        out = tempfile.mkdtemp()
+        final = os.path.join(out, "Aula 1 - Revisão [x] 00m05s-00m12s.mp4")
+        with open(final, "wb") as f:
+            f.write(b"x")
+        seen = {}
+
+        def build(opts):
+            instance = MagicMock()
+            instance.__enter__.return_value = instance
+            seen["opts"] = opts
+            instance.extract_info.side_effect = lambda url, download, process: seen.update(url=url, process=process) or {
+                "id": "playlist", "title": "playlist", "formats": []}
+
+            def process_ie_result(info, download):
+                seen["processed"] = dict(info)
+                return {**info, "requested_downloads": [{"filepath": final}]}
+
+            instance.process_ie_result.side_effect = process_ie_result
+            return instance
+
+        mock_ydl_class.side_effect = build
+        with fake_spalla():
+            result = VideoDownloader(out).download(SPALLA_URL, "best", None, 5, 12)
+        self.assertIs(seen["process"], False)
+        self.assertIn("/playlist.m3u8?sjwt=", seen["url"])
+        self.assertEqual({k: seen["processed"][k] for k in ("id", "title", "duration")},
+                         {"id": SPALLA_ID, "title": "Aula 1 - Revisão", "duration": 4004})
+        self.assertIn("download_ranges", seen["opts"])
+        self.assertEqual(seen["opts"]["http_headers"], {"Referer": "https://beyond.spalla.io/"})
+        self.assertEqual(result["title"], "Aula 1 - Revisão")
 
     @patch("yt_dlp.YoutubeDL")
     def test_probe_deletes_cookies_on_error(self, mock_ydl_class):

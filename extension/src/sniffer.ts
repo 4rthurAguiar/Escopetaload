@@ -12,13 +12,21 @@ const MEDIA_TYPE = /^(video|audio)\//;
 const SEGMENT = /\.(ts|m4s|aac)$/i;
 // Players que baixam em pedaços com URL assinada: a URL da página (via yt-dlp) é que funciona
 const SKIP_HOST = /(^|\.)(googlevideo\.com|cdninstagram\.com|fbcdn\.net)$/i;
+// Player Spalla embutido (aulas em portais): o backend resolve o HLS assinado; antes do Play não há .m3u8
+const SPALLA_PLAYER = /^https:\/\/beyond\.spalla\.io\/player\/?\?(.*&)?video=[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(&|#|$)/i;
+// Parâmetros de sessão/assinatura/range: mudam a cada requisição da mesma mídia
+const VOLATILE_PARAMS = new Set(['sjwt', 'jwt', 'token', 'uid', 'sig', 'signature', 'exp', 'expires', 'range', '_t']);
 const MAX_PER_TAB = 50;
 
-type ResponseDetails = Pick<chrome.webRequest.OnHeadersReceivedDetails, 'url' | 'initiator' | 'responseHeaders'>;
+type ResponseDetails = Pick<chrome.webRequest.OnHeadersReceivedDetails, 'url' | 'initiator' | 'responseHeaders'> &
+  Partial<Pick<chrome.webRequest.OnHeadersReceivedDetails, 'type'>>;
 
 /** Converte uma resposta de rede em mídia detectada, ou null se não for mídia baixável. */
 export function mediaFromResponse(d: ResponseDetails): MediaItem | null {
   if (d.url.length > 2048 || !isValidUrl(d.url)) return null;
+  // Iframe só interessa se for o player Spalla; sem Referer/Origin do portal: o backend usa o da Spalla
+  if (SPALLA_PLAYER.test(d.url)) return { url: d.url, ext: 'spalla', headers: { 'User-Agent': navigator.userAgent } };
+  if (d.type === 'sub_frame') return null;
   const url = new URL(d.url);
   if (SKIP_HOST.test(url.hostname)) return null;
   const header = (name: string) => d.responseHeaders?.find((h) => h.name.toLowerCase() === name)?.value ?? '';
@@ -41,11 +49,23 @@ export function mediaFromResponse(d: ResponseDetails): MediaItem | null {
 }
 
 const key = (tabId: number) => `media_${tabId}`;
-// Mesma mídia com outro token/range na query conta uma vez só
-const identity = (url: string) => {
-  const { origin, pathname } = new URL(url);
-  return origin + pathname;
-};
+
+/** Mesma mídia com outro token/range conta uma vez só; ?id=1 e ?id=2 continuam diferentes. */
+export function identity(url: string): string {
+  const { origin, pathname, searchParams } = new URL(url);
+  const kept = [...searchParams].filter(([name]) => !VOLATILE_PARAMS.has(name.toLowerCase()));
+  kept.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  return origin + pathname + (kept.length ? `?${new URLSearchParams(kept)}` : '');
+}
+
+/** True se as duas URLs forem a mesma mídia (URL digitada inválida nunca casa). */
+export function sameMedia(a: string, b: string): boolean {
+  try {
+    return identity(a) === identity(b);
+  } catch {
+    return false;
+  }
+}
 
 export async function getMedia(tabId: number): Promise<MediaItem[]> {
   const stored = await chrome.storage.session.get(key(tabId));
@@ -63,8 +83,12 @@ function serial(fn: () => Promise<void>): Promise<void> {
 export const addMedia = (tabId: number, item: MediaItem) =>
   serial(async () => {
     const items = await getMedia(tabId);
-    if (items.length >= MAX_PER_TAB || items.some((i) => identity(i.url) === identity(item.url))) return;
-    await chrome.storage.session.set({ [key(tabId)]: [...items, item] });
+    const index = items.findIndex((i) => sameMedia(i.url, item.url));
+    // Repetida: troca pela mais recente (token assinado novo, tamanho atualizado) mantendo a posição na lista
+    if (index >= 0) items[index] = item;
+    else if (items.length < MAX_PER_TAB) items.push(item);
+    else return;
+    await chrome.storage.session.set({ [key(tabId)]: items });
     await updateBadge();
   });
 
@@ -94,7 +118,7 @@ export function registerSniffer(): void {
       if (item) void addMedia(d.tabId, item);
       return undefined;
     },
-    { urls: ['http://*/*', 'https://*/*'], types: ['main_frame', 'media', 'xmlhttprequest', 'object', 'other'] },
+    { urls: ['http://*/*', 'https://*/*'], types: ['main_frame', 'sub_frame', 'media', 'xmlhttprequest', 'object', 'other'] },
     ['responseHeaders'],
   );
   chrome.tabs.onRemoved.addListener((tabId) => void clearMedia(tabId));

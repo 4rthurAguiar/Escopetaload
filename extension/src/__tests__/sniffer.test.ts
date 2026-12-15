@@ -1,10 +1,41 @@
 import { describe, expect, it } from 'vitest';
-import { mediaFromResponse } from '../sniffer';
+import { identity, mediaFromResponse, sameMedia } from '../sniffer';
 
-const res = (url: string, headers: Record<string, string> = {}, initiator = 'https://site.com') => ({
+const res = (url: string, headers: Record<string, string> = {}, initiator = 'https://site.com', type?: string) => ({
   url,
   initiator,
+  type: type as chrome.webRequest.ResourceType | undefined,
   responseHeaders: Object.entries(headers).map(([name, value]) => ({ name, value })),
+});
+const SPALLA = 'https://beyond.spalla.io/player/?video=01a155f9-02dc-714d-837d-9749fbfbc8fb';
+
+describe('identity', () => {
+  it('ignora parâmetros voláteis e a ordem, mas separa ids diferentes', () => {
+    expect(identity('https://cdn.com/v.m3u8?token=1&sjwt=a&uid=u&range=0-9')).toBe('https://cdn.com/v.m3u8');
+    expect(identity('https://cdn.com/play?type=hls&id=1&Expires=9&_t=5')).toBe('https://cdn.com/play?id=1&type=hls');
+    expect(sameMedia('https://cdn.com/play?id=1&sig=a', 'https://cdn.com/play?sig=b&id=1')).toBe(true);
+    expect(sameMedia('https://cdn.com/play?id=1', 'https://cdn.com/play?id=2')).toBe(false);
+    expect(sameMedia(`${SPALLA}`, SPALLA.replace('01a155f9', '11a155f9'))).toBe(false);
+    expect(sameMedia('https://cdn.com/v.m3u8?jwt=a&signature=b&exp=1', 'https://cdn.com/v.m3u8')).toBe(true);
+    expect(sameMedia('texto qualquer', 'texto qualquer')).toBe(false);
+  });
+});
+
+describe('player Spalla em iframe', () => {
+  it('detecta o iframe do player antes do Play, sem headers do portal', () => {
+    const item = mediaFromResponse(res(SPALLA, { 'Content-Type': 'text/html' }, 'https://portal.edu.br', 'sub_frame'));
+    expect(item).toEqual({ url: SPALLA, ext: 'spalla', headers: { 'User-Agent': navigator.userAgent } });
+    expect(mediaFromResponse(res(`${SPALLA}&autoplay=false`, {}, 'https://portal.edu.br', 'sub_frame'))?.ext).toBe('spalla');
+  });
+
+  it.each([
+    'https://www.youtube.com/embed/dQw4w9WgXcQ',
+    'https://beyond.spalla.io/player/?video=nao-e-uuid',
+    'https://evil.com/player/?video=01a155f9-02dc-714d-837d-9749fbfbc8fb',
+    'https://ads.site.com/frame.mp4',
+  ])('ignora iframe comum %s', (url) => {
+    expect(mediaFromResponse(res(url, { 'Content-Type': 'video/mp4' }, 'https://portal.edu.br', 'sub_frame'))).toBeNull();
+  });
 });
 
 describe('mediaFromResponse', () => {

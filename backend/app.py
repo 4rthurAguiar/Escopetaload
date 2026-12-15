@@ -3,6 +3,7 @@ API HTTP do EscopetaLoad: cria jobs de download, transmite progresso via SSE e e
 """
 
 import asyncio
+import hashlib
 import json
 import math
 import re
@@ -36,6 +37,7 @@ async def lifespan(_app: FastAPI):
         while True:
             await asyncio.sleep(SWEEP_SECONDS)
             jobs.purge_expired()
+            purge_probe_cache()
 
     task = asyncio.create_task(sweep())
     yield
@@ -72,8 +74,16 @@ class ProbeRequest(BaseModel):
     headers: Optional[Dict[str, str]] = None
 
 
-# Chave inclui cookies/headers: a mesma URL pode ter outro resultado logado; valor = (expira_em, resultado)
+# Chave inclui cookies (só o hash) e headers: logado o resultado muda; valor = (expira_em, resultado)
 probe_cache: Dict[Tuple[Any, ...], Tuple[float, Dict[str, Any]]] = {}
+
+
+def purge_probe_cache(now: Optional[float] = None) -> None:
+    now = time.monotonic() if now is None else now
+    # Rotas síncronas rodam em threads: list() copia de uma vez e pop() tolera outra thread ter removido
+    for key, (expires, _) in list(probe_cache.items()):
+        if expires <= now:
+            probe_cache.pop(key, None)
 
 
 def clean_request(url: str, headers: Optional[Dict[str, str]]) -> Tuple[str, Optional[Dict[str, str]]]:
@@ -127,18 +137,19 @@ def create_download(req: DownloadRequest):
 @app.post("/api/probe")
 def probe_media(req: ProbeRequest):
     url, headers = clean_request(req.url, req.headers)
-    key = (url, req.cookies_netscape, tuple(sorted((headers or {}).items())))
+    cookies = req.cookies_netscape
+    key = (url, hashlib.sha256(cookies.encode("utf-8")).digest() if cookies else None, tuple(sorted((headers or {}).items())))
     now = time.monotonic()
-    # Rotas síncronas rodam em threads: list() copia de uma vez e pop() tolera outra thread ter removido
-    for old in [k for k, (expires, _) in list(probe_cache.items()) if expires <= now]:
-        probe_cache.pop(old, None)
+    purge_probe_cache(now)
     if key in probe_cache:
         return probe_cache[key][1]
     try:
         result = probe(url, req.cookies_netscape, headers)
     except Exception as exc:
         raise HTTPException(422, jobs.ANSI_RE.sub("", str(exc)).strip() or "Não foi possível analisar a URL.")
-    probe_cache[key] = (now + PROBE_CACHE_SECONDS, result)
+    # Resultado vazio não fica em cache: "Recarregar detecção" precisa poder tentar de novo na hora
+    if result["formats"] or result["has_drm"]:
+        probe_cache[key] = (now + PROBE_CACHE_SECONDS, result)
     return result
 
 

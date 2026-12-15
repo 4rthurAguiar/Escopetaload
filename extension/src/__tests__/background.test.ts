@@ -118,7 +118,7 @@ describe('background: proteção do recorte', () => {
     const thumbnail = 'https://i.ytimg.com/vi/x/hq.jpg';
     listener({ type: 'start', url: clipMsg.url, quality: 'best', useCookies: false, title: 'Título do card', thumbnail });
     expect((await settle())?.status).toBe('completed');
-    const jobs = set.mock.calls.map(([items]) => items.job as JobState).filter(Boolean);
+    const jobs = set.mock.calls.map(([items]) => (items as { job?: JobState }).job).filter((j): j is JobState => !!j);
     expect(jobs.map((j) => [j.status, j.title, j.thumbnail])).toEqual([
       ['queued', 'Título do card', thumbnail],
       ['downloading', 'Título do card', thumbnail],

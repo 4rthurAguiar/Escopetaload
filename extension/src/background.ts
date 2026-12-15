@@ -41,13 +41,15 @@ async function errorDetail(res: Response): Promise<string> {
 
 async function run({
   url, quality, useCookies, startTime, endTime, headers, directMedia,
-  container, audioLangs, preferOriginalAudio, subtitles, subtitleLangs, throttleRate,
+  container, audioLangs, preferOriginalAudio, subtitles, subtitleLangs, throttleRate, title, thumbnail,
 }: StartMessage): Promise<void> {
   const base = await getBackendUrl();
   let jobId: string | undefined;
+  // Prévia do popup; o título final do backend (evento SSE) substitui o do card
+  const preview = { title, thumbnail };
 
   try {
-    await setState({ status: 'queued', percent: 0, message: 'Enviando para o backend...' });
+    await setState({ ...preview, status: 'queued', percent: 0, message: 'Enviando para o backend...' });
     if (startTime !== undefined || endTime !== undefined) {
       // Backend antigo ignora start_time/end_time e baixaria o vídeo inteiro em silêncio
       const health = await (await fetch(`${base}/api/health`)).json().catch(() => ({}));
@@ -82,7 +84,7 @@ async function run({
     let last: JobEvent | undefined;
     for await (const event of readSse(stream.body)) {
       last = event;
-      await setState({ ...event, jobId });
+      await setState({ ...preview, ...event, jobId });
     }
 
     if (last?.status === 'completed') {
@@ -96,7 +98,7 @@ async function run({
   } catch (err) {
     const message = (err as Error).message;
     const error = /failed to fetch|network/i.test(message) ? 'Backend offline ou inacessível.' : message;
-    await setState({ status: 'error', percent: 0, message: 'Erro no download', error, jobId });
+    await setState({ ...preview, status: 'error', percent: 0, message: 'Erro no download', error, jobId });
     notify('Erro no download', error);
   }
 }

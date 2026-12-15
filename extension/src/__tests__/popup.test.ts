@@ -246,22 +246,6 @@ it('cookies e "só áudio" ficam no ⚙; opções ligadas aparecem como tags', a
   expect(elements['active-flags'].hidden).toBe(true);
 });
 
-it('sem mídia na aba o campo manual abre sozinho, mas respeita quem já mexeu nele', async () => {
-  tabMedia = [];
-  onSessionChanged({ media_7: { newValue: [] } });
-  await vi.waitFor(() => expect(elements.manual.open).toBe(true));
-  elements['manual-summary'].dispatch('click'); // usuário fecha
-  elements.manual.open = false;
-  tabMedia = [sniffed];
-  onSessionChanged({ media_7: { newValue: [sniffed] } });
-  await vi.waitFor(() => expect(cards()).toHaveLength(1));
-  tabMedia = [];
-  onSessionChanged({ media_7: { newValue: [] } });
-  await vi.waitFor(() => expect(cards()).toHaveLength(0));
-  expect(elements.manual.open).toBe(false);
-  tabMedia = [sniffed];
-});
-
 it('preferências salvas vão para o download; throttle só no YouTube', () => {
   const change = (id: string, value: string | boolean) => {
     if (typeof value === 'boolean') elements[id].checked = value;
@@ -349,6 +333,27 @@ describe('backend online, página do YouTube', () => {
     expect([a.open, b.open]).toEqual([false, false]);
   });
 
+  it('baixar mostra no rodapé a thumbnail e o título do vídeo', () => {
+    elements['audio-only-site'].checked = false;
+    elements['audio-only-site'].dispatch('change');
+    clickDownload(button(cards()[0], 'Baixar'));
+    expect(lastMessage()).toMatchObject({ url: pageUrl, title: 'Vídeo de teste', thumbnail: probeResult.thumbnail });
+    expect([elements.job.hidden, elements['job-preview'].hidden, elements['job-thumb'].hidden]).toEqual([false, false, false]);
+    expect([elements['job-thumb'].src, elements['job-title'].textContent]).toEqual([probeResult.thumbnail, 'Vídeo de teste']);
+    // reabrir o popup: o estado do job guardado pelo service worker traz a prévia de volta
+    onSessionChanged({ job: { newValue: { status: 'downloading', percent: 45, message: 'Baixando [MP4]: 45.0%', title: 'Título final', thumbnail: 'http://inseguro/x.jpg' } } });
+    expect([elements['job-title'].textContent, elements['job-thumb'].hidden]).toEqual(['Título final', true]); // só https
+    // stream sem título: o host vira o título
+    clickDownload(button(cards()[1], 'Baixar'));
+    expect(lastMessage()).toMatchObject({ title: 'cdn.site.com', thumbnail: undefined });
+    // thumbnail quebrada some e não volta a cada evento
+    onSessionChanged({ job: { newValue: { status: 'downloading', percent: 1, message: '', title: 'x', thumbnail: 'https://cdn/quebrada.jpg' } } });
+    elements['job-thumb'].dispatch('error');
+    onSessionChanged({ job: { newValue: { status: 'downloading', percent: 2, message: '', title: 'x', thumbnail: 'https://cdn/quebrada.jpg' } } });
+    expect([elements['job-thumb'].hidden, elements['job-preview'].hidden]).toEqual([true, false]);
+    onSessionChanged({ job: { newValue: { status: 'completed', percent: 100, message: 'Concluído' } } });
+  });
+
   it('card da página com thumbnail, duração e resolução; Detalhes com codecs e bitrate', () => {
     const [card] = cards();
     const img = all(card).find((e) => e.tagName === 'img')!;
@@ -378,11 +383,107 @@ describe('backend online, página do YouTube', () => {
     elements.quality.value = '137';
     elements.quality.dispatch('change');
     expect(store.quality).toBe('720p'); // format_id não vira padrão
+    radioOf(cards()[0]).dispatch('change'); // card da página
     clickDownload();
     expect(lastMessage()).toMatchObject({ url: pageUrl, quality: '137' });
     elements.url.value = 'https://site.com/outro-video';
     elements.url.dispatch('input');
     clickDownload();
     expect(lastMessage().quality).toBe('720p');
+  });
+});
+
+describe('aba sem vídeo (ex.: WhatsApp Web) e link colado', () => {
+  const pasted = 'https://vimeo.com/123456';
+  const pastedResult: ProbeResult = {
+    title: 'Link colado', thumbnail: 'https://i.vimeocdn.com/t.jpg', duration: 65, is_live: false, has_drm: false,
+    formats: [{ format_id: 'hls-720', ext: 'mp4', height: 720, vcodec: 'avc1', acodec: 'mp4a' }],
+  };
+  const probed: { url: string; cookies: boolean }[] = [];
+
+  beforeAll(async () => {
+    resetDom();
+    store = {};
+    tabMedia = [];
+    tab = { id: 9, url: 'https://web.whatsapp.com/' };
+    vi.mocked(fetch).mockImplementation(async (url, init) => {
+      if (!String(url).endsWith('/api/probe')) return new Response(JSON.stringify({ status: 'ok', ffmpeg: true, clip: true }));
+      const body = JSON.parse(String(init!.body));
+      probed.push({ url: body.url, cookies: 'cookies_netscape' in body });
+      const empty = { is_live: false, has_drm: false, formats: [] };
+      return new Response(JSON.stringify(body.url === pasted ? pastedResult : empty));
+    });
+    vi.resetModules();
+    await import('../popup/popup');
+    await vi.waitFor(() => expect(elements['probe-status'].textContent).toBe('Nenhuma mídia detectada nesta aba.'));
+  });
+
+  it('sem mídia: aviso de vazio, Recarregar detecção e campo manual aberto', () => {
+    expect([cards().length, elements.redetect.hidden, elements.manual.open]).toEqual([0, false, true]);
+  });
+
+  it('colar um link analisa (com debounce) e mostra o card com thumbnail, sem o aviso de vazio', async () => {
+    elements.url.value = pasted;
+    elements.url.dispatch('input');
+    elements.url.dispatch('input'); // várias teclas, uma análise só
+    expect(probed.filter((p) => p.url === pasted)).toHaveLength(0); // ainda no debounce
+    await vi.waitFor(() => expect(cards()).toHaveLength(1));
+    expect(probed.filter((p) => p.url === pasted)).toHaveLength(1);
+    const [card] = cards();
+    expect(text(card)).toContain('Link colado');
+    expect(text(card)).toContain('720p');
+    expect(all(card).find((e) => e.tagName === 'img')?.src).toBe(pastedResult.thumbnail);
+    expect([elements['probe-status'].textContent, elements.redetect.hidden]).toEqual(['', true]);
+    expect(elements.manual.open).toBe(true); // usuário está no campo: não recolhe
+    // formatos do link colado no seletor, e o format_id vale para ele
+    const group = elements.quality.querySelector('optgroup')!;
+    expect(group.children.map((o) => (o as FakeElement).value)).toEqual(['hls-720']);
+    elements.quality.value = 'hls-720';
+    clickDownload(button(card, 'Baixar'));
+    expect(lastMessage()).toMatchObject({ url: pasted, quality: 'hls-720', title: 'Link colado', thumbnail: pastedResult.thumbnail });
+    elements.quality.value = 'best';
+  });
+
+  it('ativar cookies reanalisa a página e o link colado', async () => {
+    probed.length = 0;
+    elements['use-cookies'].checked = true;
+    elements['use-cookies'].dispatch('change');
+    await vi.waitFor(() => expect(probed.map((p) => p.url).sort()).toEqual([pasted, 'https://web.whatsapp.com/'].sort()));
+    elements['use-cookies'].checked = false;
+    elements['use-cookies'].dispatch('change');
+  });
+
+  it('render antigo que termina depois não apaga os cards (renderSeq)', async () => {
+    // getMedia lento da 1ª chamada (lista vazia) resolve depois da 2ª (com mídia)
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    const session = (chrome.storage.session as unknown as { get: (key: string) => Promise<unknown> });
+    const original = session.get;
+    session.get = async (key) => {
+      session.get = original;
+      await gate;
+      return { [key]: [] };
+    };
+    onSessionChanged({ media_9: { newValue: [] } }); // 1ª: fica presa
+    tabMedia = [sniffed];
+    onSessionChanged({ media_9: { newValue: [sniffed] } }); // 2ª: link colado + stream
+    await vi.waitFor(() => expect(cards()).toHaveLength(2));
+    release();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(cards()).toHaveLength(2);
+    expect(elements['probe-status'].textContent).toBe('');
+  });
+
+  it('voltar para uma mídia da aba ou limpar o link restaura o estado da aba', async () => {
+    button(cards()[1], 'Baixar').dispatch('click'); // escolhe o stream da aba
+    await vi.waitFor(() => expect(cards()).toHaveLength(1));
+    expect(text(cards()[0])).toContain('cdn.site.com');
+    expect(elements.quality.querySelector('optgroup')).toBeNull();
+
+    tabMedia = [];
+    elements.url.value = '';
+    elements.url.dispatch('input');
+    await vi.waitFor(() => expect(cards()).toHaveLength(0));
+    expect([elements['probe-status'].textContent, elements.redetect.hidden]).toEqual(['Nenhuma mídia detectada nesta aba.', false]);
   });
 });

@@ -20,6 +20,8 @@ export interface JobEvent {
 /** Estado do job ativo guardado em chrome.storage.session (chave "job"). */
 export interface JobState extends JobEvent {
   jobId?: string;
+  /** Miniatura do vídeo em download (prévia no rodapé do popup). */
+  thumbnail?: string;
 }
 
 export interface StartMessage {
@@ -42,6 +44,9 @@ export interface StartMessage {
   subtitleLangs?: string[];
   /** Limite em bytes/s (o popup só manda para URLs do YouTube). */
   throttleRate?: number;
+  /** Prévia do vídeo (título/thumbnail do card escolhido) para o rodapé do popup; não vai ao backend. */
+  title?: string;
+  thumbnail?: string;
 }
 
 /** Mídia capturada pelo sniffer numa aba (chrome.storage.session, chave "media_<tabId>"). */

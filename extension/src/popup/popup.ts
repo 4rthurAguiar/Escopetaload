@@ -8,6 +8,7 @@ import {
   TERMINAL,
   getBackendUrl,
   type JobState,
+  type MediaItem,
   type ProbeFormat,
   type ProbeResult,
   type Quality,
@@ -28,7 +29,14 @@ function el<K extends keyof HTMLElementTagNameMap>(
 const YOUTUBE_THROTTLE = 2_000_000; // bytes/s
 const EXT_TAG: Record<string, string> = { m3u8: 'HLS', mpd: 'DASH', spalla: 'Spalla', m4a: 'Áudio', mpeg: 'Áudio' };
 const mb = (bytes: number) => `${(bytes / 1048576).toFixed(1)} MB`;
-const hostname = (url: string) => (url ? new URL(url).hostname : '');
+const hostname = (url: string) => {
+  try {
+    return new URL(url).hostname;
+  } catch {
+    return url; // link colado sem "https://"
+  }
+};
+const httpsOnly = (url?: string) => (url?.startsWith('https://') ? url : undefined);
 
 const urlInput = $<HTMLInputElement>('url');
 const platform = $('platform');
@@ -53,6 +61,8 @@ const isClip = () => !clip.hidden; // painel de recorte aberto = baixar só o tr
 const manual = $<HTMLDetailsElement>('manual');
 const activeFlags = $('active-flags');
 const jobFooter = $('job');
+const jobPreview = $('job-preview');
+const jobThumb = $<HTMLImageElement>('job-thumb');
 const mediaList = $('media-list');
 const probeStatus = $('probe-status');
 const drm = $('drm');
@@ -79,6 +89,16 @@ let savedQuality: Quality = 'best'; // qualidade padrão salva (só presets, nun
 let audioOnlySites: string[] = [];
 let manualTouched = false; // usuário abriu/fechou "Colar link manualmente": não mexer mais sozinho
 let openMenu: HTMLDetailsElement | undefined; // só um menu ⋯ aberto por vez
+let renderSeq = 0; // getMedia é assíncrono: só o renderMedia mais recente mexe na tela
+let tabMedia: MediaItem[] = [];
+// Link colado em #url (fora da aba): analisado à parte para ganhar card e formatos
+let manualUrl = '';
+let manualProbe: ProbeResult | null | undefined; // undefined = analisando
+let manualSeq = 0;
+let manualTimer: ReturnType<typeof setTimeout> | undefined;
+let formatsUrl = ''; // de qual URL são os "Formatos detectados" do seletor
+let selected: Choice | undefined; // mídia escolhida: título e thumbnail viram a prévia do download
+let failedThumb = ''; // thumbnail do rodapé que falhou ao carregar
 
 function showDrm(): void {
   drm.hidden = !(probe?.has_drm || streamDrm || jobDrm);
@@ -121,12 +141,14 @@ async function copyUrl(url: string, btn: HTMLButtonElement): Promise<void> {
   setTimeout(() => (btn.textContent = 'Copiar URL'), 1500);
 }
 
-/** Variantes reais da página no seletor de qualidade: uma por resolução/extensão. */
+/** Variantes reais da página (ou do link colado) no seletor de qualidade: uma por resolução/extensão. */
 function renderFormats(): void {
+  const source = manualUrl ? manualProbe : probe;
+  formatsUrl = manualUrl || pageUrl;
   quality.querySelector('optgroup')?.remove();
   const best = new Map<string, ProbeFormat>();
   // O yt-dlp lista do pior para o melhor: o último de cada resolução/ext é o de maior bitrate
-  for (const f of probe?.formats ?? []) if (f.format_id && f.height && f.vcodec !== 'none') best.set(`${f.height}-${f.ext}`, f);
+  for (const f of source?.formats ?? []) if (f.format_id && f.height && f.vcodec !== 'none') best.set(`${f.height}-${f.ext}`, f);
   if (best.size) {
     const options = [...best.values()]
       .sort((a, b) => b.height! - a.height!)
@@ -136,28 +158,35 @@ function renderFormats(): void {
   if (!quality.value) quality.value = savedQuality; // o format_id escolhido sumiu na nova análise
 }
 
-/** Cards da página (se o yt-dlp achou formatos) e das mídias que o sniffer capturou nesta aba. */
+/** Card de uma URL analisada pelo /api/probe (página da aba ou link colado). */
+function probeChoice(result: ProbeResult, url: string): Choice {
+  const top = Math.max(0, ...result.formats.map((f) => f.height ?? 0));
+  return {
+    title: result.title ?? hostname(url),
+    url,
+    meta: result.duration ? formatTime(result.duration) : '',
+    tags: [top ? `${top}p` : '', result.is_live ? 'AO VIVO' : ''].filter(Boolean),
+    thumbnail: httpsOnly(result.thumbnail),
+    details: [
+      ['Duração', result.duration ? formatTime(result.duration) : '—'],
+      ['Idiomas de áudio', result.audio_langs?.join(', ') || '—'],
+      ['Legendas', result.subtitles?.join(', ') || '—'],
+      ...result.formats.map((f): [string, string] => [f.format_id ?? '?', describeFormat(f)]),
+      ['URL', url],
+    ],
+  };
+}
+
+/** Cards do link colado, da página (se o yt-dlp achou formatos) e das mídias que o sniffer capturou nesta aba. */
 async function renderMedia(): Promise<void> {
+  const seq = ++renderSeq;
+  const media = tabId === undefined ? [] : await getMedia(tabId);
+  if (seq !== renderSeq) return; // uma chamada mais nova já desenhou (ou vai desenhar) o estado atual
+  tabMedia = media;
   const choices: Choice[] = [];
-  const page = probe;
-  if (page?.formats.length) {
-    const top = Math.max(0, ...page.formats.map((f) => f.height ?? 0));
-    choices.push({
-      title: page.title ?? hostname(pageUrl),
-      url: pageUrl,
-      meta: page.duration ? formatTime(page.duration) : '',
-      tags: [top ? `${top}p` : '', page.is_live ? 'AO VIVO' : ''].filter(Boolean),
-      thumbnail: page.thumbnail?.startsWith('https://') ? page.thumbnail : undefined,
-      details: [
-        ['Duração', page.duration ? formatTime(page.duration) : '—'],
-        ['Idiomas de áudio', page.audio_langs?.join(', ') || '—'],
-        ['Legendas', page.subtitles?.join(', ') || '—'],
-        ...page.formats.map((f): [string, string] => [f.format_id ?? '?', describeFormat(f)]),
-        ['URL', pageUrl],
-      ],
-    });
-  }
-  for (const m of tabId === undefined ? [] : await getMedia(tabId)) {
+  if (manualUrl && manualProbe?.formats.length) choices.push(probeChoice(manualProbe, manualUrl));
+  if (probe?.formats.length) choices.push(probeChoice(probe, pageUrl));
+  for (const m of media) {
     choices.push({
       title: hostname(m.url),
       url: m.url,
@@ -175,12 +204,14 @@ async function renderMedia(): Promise<void> {
         urlInput.value = choice.url;
         selectedHeaders = choice.headers;
         selectedDirectMedia = choice.ext !== undefined && choice.ext !== 'spalla';
+        selected = choice;
       };
       // Já marcada (aba aberta direto no .m3u8, token renovado): URL, headers e tipo seguem a mídia capturada
       if (input.checked) select();
       const choose = () => {
         input.checked = true;
         select();
+        if (manualUrl && choice.url !== manualUrl) clearManual(); // voltou para uma mídia da aba
         updatePlatform();
         streamDrm = false; // o aviso era do item anterior
         showDrm();
@@ -225,10 +256,43 @@ async function renderMedia(): Promise<void> {
     }),
   );
   showDrm();
-  redetect.hidden = probe === undefined || choices.length > 0;
+  const analyzing = probe === undefined || (!!manualUrl && manualProbe === undefined);
+  redetect.hidden = analyzing || choices.length > 0;
   // Sem nada detectado (ou aba sem URL válida) o caminho é colar o link; com mídias, os cards bastam
   if (!manualTouched && probe !== undefined) manual.open = !choices.length;
-  probeStatus.textContent = probe === undefined ? 'Analisando a página...' : choices.length ? '' : 'Nenhuma mídia detectada nesta aba.';
+  probeStatus.textContent =
+    choices.length ? ''
+    : analyzing ? (manualUrl ? 'Analisando o link...' : 'Analisando a página...')
+    : manualUrl ? 'Não foi possível analisar o link colado; ainda dá para tentar baixar.'
+    : 'Nenhuma mídia detectada nesta aba.';
+}
+
+/** Analisa o link colado em #url, se for de fora da aba; link vazio ou da aba volta ao estado da aba. */
+async function runManualProbe(force = false): Promise<void> {
+  const typed = urlInput.value.trim();
+  const fromTab = !typed || sameMedia(typed, pageUrl) || tabMedia.some((m) => sameMedia(m.url, typed));
+  if (fromTab || !isValidUrl(typed)) {
+    if (manualUrl) clearManual();
+    return;
+  }
+  if (!force && sameMedia(typed, manualUrl)) return;
+  const seq = ++manualSeq;
+  manualUrl = typed;
+  manualProbe = undefined;
+  void renderMedia();
+  const result = await fetchProbe(typed);
+  if (seq !== manualSeq) return;
+  manualProbe = result;
+  renderFormats();
+  await renderMedia();
+}
+
+function clearManual(): void {
+  manualSeq++;
+  manualUrl = '';
+  manualProbe = undefined;
+  renderFormats();
+  void renderMedia();
 }
 
 /** POST /api/probe; null se o backend estiver offline, demorar demais ou não reconhecer a URL. */
@@ -280,6 +344,12 @@ function render(job: JobState): void {
   const active = !TERMINAL.includes(job.status);
   const percent = job.status === 'error' ? 100 : job.percent;
   jobFooter.hidden = false; // rodapé só aparece depois do primeiro download
+  // Prévia de qual vídeo está baixando (fica no estado do job: sobrevive a fechar o popup)
+  const thumb = httpsOnly(job.thumbnail) ?? '';
+  if (jobThumb.src !== thumb) jobThumb.src = thumb;
+  jobThumb.hidden = !thumb || thumb === failedThumb;
+  $('job-title').textContent = job.title ?? '';
+  jobPreview.hidden = !job.title && jobThumb.hidden;
   bar.style.width = `${percent}%`;
   bar.className = job.status;
   progress.setAttribute('aria-valuenow', String(Math.round(percent)));
@@ -350,12 +420,21 @@ chrome.storage.session.onChanged.addListener((changes) => {
   if (tabId !== undefined && changes[`media_${tabId}`]) void renderMedia();
 });
 
+jobThumb.addEventListener('error', () => {
+  failedThumb = jobThumb.src;
+  jobThumb.hidden = true;
+  jobPreview.hidden = !$('job-title').textContent;
+});
+
 urlInput.addEventListener('input', () => {
   selectedHeaders = undefined; // URL digitada não herda os headers da mídia capturada
   selectedDirectMedia = false;
   streamDrm = false;
+  manualTouched = true; // usuário está usando o campo: não recolher sozinho
   updatePlatform();
   void renderMedia();
+  clearTimeout(manualTimer);
+  manualTimer = setTimeout(() => void runManualProbe(), 350);
 });
 
 redetect.addEventListener('click', async () => {
@@ -457,6 +536,11 @@ useCookies.addEventListener('change', async () => {
   }
   renderFlags();
   await chrome.storage.local.set({ useCookies: useCookies.checked });
+  // Com cookies, páginas que exigem login (ex.: Instagram) podem passar a mostrar mídia
+  if (useCookies.checked) {
+    if (pageUrl) void runProbe();
+    if (manualUrl) void runManualProbe(true);
+  }
 });
 
 /** Baixa a URL do campo com a qualidade escolhida (ou `override`) e as preferências salvas. */
@@ -477,12 +561,17 @@ function startDownload(override?: Quality): void {
     render({ status: 'error', percent: 0, message: '', error: range.error });
     return;
   }
-  render({ status: 'queued', percent: 0, message: 'Preparando download...' });
-  // format_id veio da análise da página: outra mídia usa a qualidade padrão
-  const chosen = PRESETS.includes(quality.value) || sameMedia(url, pageUrl) ? quality.value : savedQuality;
+  const preview = selected && sameMedia(url, selected.url) ? selected : undefined;
+  const title = preview?.title ?? hostname(url);
+  const thumbnail = preview?.thumbnail;
+  render({ status: 'queued', percent: 0, message: 'Preparando download...', title, thumbnail });
+  // format_id veio da análise de uma URL: outra mídia usa a qualidade padrão
+  const chosen = PRESETS.includes(quality.value) || sameMedia(url, formatsUrl) ? quality.value : savedQuality;
   const msg: StartMessage = {
     type: 'start',
     url,
+    title,
+    thumbnail,
     quality: override ?? chosen,
     useCookies: useCookies.checked,
     startTime: range?.startTime,

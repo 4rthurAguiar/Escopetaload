@@ -71,16 +71,17 @@ input:focus-visible, select:focus-visible, button:focus-visible { outline: 2px s
 .media legend { font-weight: 600; padding: 0 4px; }
 /* Sem overflow próprio: o menu ⋯ abre por cima dos cards de baixo sem ser cortado (o popup rola inteiro) */
 #media-list { display: flex; flex-direction: column; gap: 6px; }
-.card { display: flex; align-items: center; gap: 6px; padding: 6px 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); }
+/* Ações embaixo: a thumbnail e o título não disputam largura com Baixar + ⋯ */
+.card { display: flex; flex-direction: column; gap: 6px; padding: 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); }
 .card:has(:checked) { border-color: var(--accent); }
-.card-main { flex: 1; min-width: 0; margin: 0; font-weight: 400; cursor: pointer; align-items: flex-start; }
+.card-main { min-width: 0; margin: 0; font-weight: 400; cursor: pointer; align-items: flex-start; }
 .card-main input { margin-top: 3px; }
-.card-main img { width: 64px; height: 36px; object-fit: cover; border-radius: 4px; flex: none; background: var(--bg); }
+.card-main img, .job-preview img { width: 88px; height: 50px; object-fit: cover; border-radius: 6px; flex: none; background: var(--bg); }
 .card-info { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
 .card-title { font-weight: 600; overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 .card-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; font-size: 11px; color: var(--muted); }
 .tag { padding: 0 5px; border-radius: 4px; background: var(--border); color: var(--text); font-weight: 600; }
-.card-actions { display: flex; align-items: center; gap: 2px; flex: none; }
+.card-actions { display: flex; align-items: center; justify-content: flex-end; gap: 4px; }
 .chip { padding: 3px 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg); color: var(--text); font-size: 11px; }
 .chip:hover { border-color: var(--accent-2); }
 .chip.main { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 700; }
@@ -126,6 +127,9 @@ button { font: inherit; cursor: pointer; }
 button:disabled { opacity: 0.5; cursor: not-allowed; }
 
 #job[hidden] { display: none; }
+#job { margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--border); }
+.job-preview { display: flex; align-items: center; gap: 8px; }
+.job-preview[hidden], .job-preview img[hidden] { display: none; }
 .progress { height: 8px; margin-top: 8px; background: var(--surface); border-radius: 999px; overflow: hidden; }
 #bar { height: 100%; width: 0; background: linear-gradient(90deg, var(--accent), #fb923c); transition: width 0.3s ease; }
 #bar.completed { background: var(--ok); }

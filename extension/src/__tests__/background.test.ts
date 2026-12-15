@@ -106,6 +106,29 @@ describe('background: proteção do recorte', () => {
     expect(JSON.parse(fetchMock.mock.calls[1][1].body)).toEqual({ url: clipMsg.url, quality: '137' });
   });
 
+  it('guarda título e thumbnail no estado do job do início ao fim (título final do backend prevalece)', async () => {
+    const sse = [
+      { status: 'downloading', percent: 45, message: 'Baixando [MP4]: 45.0%' },
+      { status: 'completed', percent: 100, message: 'Concluído', title: 'Título real', filename: 'x.mp4' },
+    ].map((e) => `data: ${JSON.stringify(e)}\n\n`).join('');
+    fetchMock
+      .mockResolvedValueOnce(new Response('{"job_id":"j1"}', { status: 202 }))
+      .mockResolvedValueOnce(new Response(sse, { headers: { 'Content-Type': 'text/event-stream' } }));
+    const set = vi.spyOn(chrome.storage.session, 'set');
+    const thumbnail = 'https://i.ytimg.com/vi/x/hq.jpg';
+    listener({ type: 'start', url: clipMsg.url, quality: 'best', useCookies: false, title: 'Título do card', thumbnail });
+    expect((await settle())?.status).toBe('completed');
+    const jobs = set.mock.calls.map(([items]) => items.job as JobState).filter(Boolean);
+    expect(jobs.map((j) => [j.status, j.title, j.thumbnail])).toEqual([
+      ['queued', 'Título do card', thumbnail],
+      ['downloading', 'Título do card', thumbnail],
+      ['completed', 'Título real', thumbnail],
+    ]);
+    // prévia não vai ao backend
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({ url: clipMsg.url, quality: 'best' });
+    set.mockRestore();
+  });
+
   it('download completo não consulta o health', async () => {
     fetchMock.mockResolvedValueOnce(new Response('{"detail":"parou aqui"}', { status: 400 }));
     listener({ ...clipMsg, startTime: undefined, endTime: undefined });

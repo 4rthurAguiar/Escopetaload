@@ -71,6 +71,12 @@ const radioOf = (card: FakeElement) => all(card).find((e) => e.type === 'radio')
 
 let focused: FakeElement | undefined;
 const elements: Record<string, FakeElement> = {};
+/** Começa como no popup.html: painéis que nascem ocultos. */
+function resetDom() {
+  for (const id in elements) delete elements[id];
+  for (const id of ['clip', 'job', 'active-flags', 'audio-only-row']) (elements[id] = new FakeElement()).hidden = true;
+}
+resetDom();
 vi.stubGlobal('document', {
   getElementById: (id: string) => (elements[id] ??= new FakeElement()),
   querySelector: () => null,
@@ -92,6 +98,7 @@ const lastMessage = () => sendMessage.mock.lastCall![0] as StartMessage;
 let onSessionChanged: (changes: Record<string, { newValue?: unknown }>) => void;
 let store: Record<string, unknown> = {}; // chrome.storage.local
 let tab = { id: 7, url: tabUrl };
+let tabMedia = [sniffed];
 vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new TypeError('Failed to fetch'))); // backend offline
 vi.stubGlobal('chrome', {
   storage: {
@@ -100,11 +107,12 @@ vi.stubGlobal('chrome', {
       set: async (items: Record<string, unknown>) => void Object.assign(store, items),
     },
     session: {
-      get: async (key: string) => (key === 'media_7' ? { media_7: [sniffed] } : {}),
+      get: async (key: string) => (key.startsWith('media_') ? { [key]: tabMedia } : {}),
       onChanged: { addListener: (fn: typeof onSessionChanged) => (onSessionChanged = fn) },
     },
   },
   tabs: { query: async () => [tab], reload: async () => {} },
+  permissions: { request: async () => true, contains: async () => true },
   runtime: { sendMessage },
 });
 
@@ -119,6 +127,8 @@ it('mídia já marcada envia a URL atual e os headers capturados', async () => {
   const radio = () => (cards()[0] ? radioOf(cards()[0]) : undefined);
   await vi.waitFor(() => expect(radio()?.checked).toBe(true));
   expect(elements.url.value).toBe(sniffed.url);
+  // há mídia detectada: o campo manual fica recolhido; sem download ainda, sem rodapé de progresso
+  expect([elements.manual.open, elements.job.hidden, elements.clip.hidden]).toEqual([false, true, true]);
 
   elements.download.dispatch('click');
   const msg = sendMessage.mock.calls[0][0] as StartMessage;
@@ -151,27 +161,37 @@ it('download recusado por DRM mostra o aviso, e some no próximo download', () =
   expect(elements.drm.hidden).toBe(true);
 });
 
-it('card do stream: tags, Copiar, Detalhes, Áudio e Recortar', async () => {
+it('card do stream: só Baixar + menu ⋯ com Copiar URL, Detalhes, Só áudio e Recortar trecho', async () => {
   const [card] = cards();
   expect(text(card)).toContain('HLS');
   expect(text(card)).toContain('cdn.site.com');
   expect(all(card).some((e) => e.tagName === 'img')).toBe(false); // sem probe: sem thumbnail
+  // visíveis: só o botão Baixar e o resumo do menu; o resto fica dentro do <details>
+  const actions = card.children[1] as FakeElement;
+  expect(actions.children.map((c) => (c as FakeElement).tagName)).toEqual(['button', 'details']);
+  const menu = actions.children[1] as FakeElement;
+  expect(menu.children[0]).toMatchObject({ tagName: 'summary', textContent: '⋯' });
+  expect(all(menu).filter((e) => e.tagName === 'button').map((b) => b.textContent))
+    .toEqual(['Só áudio (MP3)', 'Recortar trecho', 'Copiar URL', 'Detalhes']);
 
-  button(card, 'Copiar').dispatch('click');
+  menu.open = true;
+  button(card, 'Copiar URL').dispatch('click');
   expect(writeText).toHaveBeenCalledWith(sniffed.url);
   await vi.waitFor(() => expect(button(card, 'Copiado!')).toBeTruthy());
 
   button(card, 'Detalhes').dispatch('click');
+  expect(menu.open).toBe(false); // ação do menu fecha o menu
   expect(elements.details.open).toBe(true);
   const rows = elements['details-list'].children.map((c) => (c as FakeElement).textContent);
   expect(rows).toEqual(['Tipo', 'M3U8', 'Tamanho', '—', 'Referer', 'https://site.com/', 'Origin', 'https://site.com', 'URL', sniffed.url]);
   elements['details-close'].dispatch('click');
   expect(elements.details.open).toBe(false);
 
-  // Áudio escolhe a mídia (a URL digitada antes some) e baixa direto em MP3
+  // Só áudio escolhe a mídia (a URL digitada antes some) e baixa direto em MP3
   elements.url.value = 'https://site.com/outra';
   elements.download.disabled = false;
-  button(card, 'Áudio').dispatch('click');
+  button(card, 'Só áudio (MP3)').dispatch('click');
+  expect(elements.job.hidden).toBe(false); // download em curso: rodapé de progresso aparece
   expect(lastMessage()).toMatchObject({ url: sniffed.url, quality: 'audio', headers: sniffed.headers, directMedia: true });
 
   // Com um download em andamento, os botões do card não disparam outro
@@ -182,9 +202,64 @@ it('card do stream: tags, Copiar, Detalhes, Áudio e Recortar', async () => {
   button(card, 'Baixar').dispatch('click');
   expect(lastMessage()).toMatchObject({ url: sniffed.url, quality: 'best' });
 
-  button(card, 'Recortar').dispatch('click');
-  expect([elements['mode-clip'].checked, elements.clip.hidden, focused]).toEqual([true, false, elements['clip-start']]);
-  elements['mode-clip'].checked = false;
+  button(card, 'Recortar trecho').dispatch('click');
+  expect([elements.clip.hidden, focused]).toEqual([false, elements['clip-start']]);
+  elements['clip-close'].dispatch('click');
+  expect(elements.clip.hidden).toBe(true);
+});
+
+it('recorte sob demanda: Baixar trecho envia os tempos; ✕ volta ao download completo', () => {
+  elements['manual-clip'].dispatch('click');
+  expect([elements.clip.hidden, focused]).toEqual([false, elements['clip-start']]);
+  elements['clip-start'].value = '1900';
+  elements['clip-end'].value = '20:30';
+  clickDownload(elements['clip-download']);
+  expect(elements['clip-start'].value).toBe('19:00'); // normalizado
+  expect(lastMessage()).toMatchObject({ url: sniffed.url, startTime: 1140, endTime: 1230 });
+
+  elements['clip-end'].value = '10:00';
+  clickDownload(elements['clip-download']);
+  expect(elements.status.textContent).toContain('maior que o tempo inicial'); // validateRange continua valendo
+
+  elements['clip-close'].dispatch('click');
+  clickDownload();
+  expect([lastMessage().startTime, lastMessage().endTime]).toEqual([undefined, undefined]);
+});
+
+it('cookies e "só áudio" ficam no ⚙; opções ligadas aparecem como tags', async () => {
+  expect(elements['active-flags'].hidden).toBe(true); // nada ligado
+  elements['use-cookies'].checked = true;
+  elements['use-cookies'].dispatch('change');
+  await vi.waitFor(() => expect(store.useCookies).toBe(true));
+  elements['pref-container'].value = 'mkv';
+  elements['pref-container'].dispatch('change');
+  expect(elements['active-flags'].hidden).toBe(false);
+  expect(text(elements['active-flags'])).toBe('Cookies ativosMKV');
+  clickDownload();
+  expect(lastMessage().useCookies).toBe(true);
+
+  elements['use-cookies'].checked = false;
+  elements['use-cookies'].dispatch('change');
+  elements['pref-container'].value = 'mp4';
+  elements['pref-container'].dispatch('change');
+  await vi.waitFor(() => expect(store.useCookies).toBe(false));
+  expect(elements['active-flags'].hidden).toBe(true);
+});
+
+it('sem mídia na aba o campo manual abre sozinho, mas respeita quem já mexeu nele', async () => {
+  tabMedia = [];
+  onSessionChanged({ media_7: { newValue: [] } });
+  await vi.waitFor(() => expect(elements.manual.open).toBe(true));
+  elements['manual-summary'].dispatch('click'); // usuário fecha
+  elements.manual.open = false;
+  tabMedia = [sniffed];
+  onSessionChanged({ media_7: { newValue: [sniffed] } });
+  await vi.waitFor(() => expect(cards()).toHaveLength(1));
+  tabMedia = [];
+  onSessionChanged({ media_7: { newValue: [] } });
+  await vi.waitFor(() => expect(cards()).toHaveLength(0));
+  expect(elements.manual.open).toBe(false);
+  tabMedia = [sniffed];
 });
 
 it('preferências salvas vão para o download; throttle só no YouTube', () => {
@@ -236,27 +311,42 @@ describe('backend online, página do YouTube', () => {
   };
 
   beforeAll(async () => {
-    for (const id in elements) delete elements[id];
+    resetDom();
     store = { quality: '720p', audioOnlySites: ['www.youtube.com', 'outro.com'] };
     tab = { id: 8, url: pageUrl };
     vi.mocked(fetch).mockImplementation(async (url) =>
       new Response(JSON.stringify(String(url).endsWith('/api/probe') ? probeResult : { status: 'ok', ffmpeg: true, clip: true })));
     vi.resetModules();
     await import('../popup/popup');
-    await vi.waitFor(() => expect(cards()).toHaveLength(1));
+    await vi.waitFor(() => expect(cards()).toHaveLength(2)); // página + stream do sniffer
   });
 
   it('"sempre apenas áudio neste site" seleciona MP3 ao abrir e pode ser desligado', () => {
     expect([elements['audio-only-row'].hidden, elements['audio-only-site'].checked]).toEqual([false, true]);
     expect(elements.quality.value).toBe('audio');
+    expect(text(elements['active-flags'])).toBe('Só áudio neste site');
+    expect(elements.manual.open).toBe(false);
     elements['audio-only-site'].checked = false;
     elements['audio-only-site'].dispatch('change');
     expect(elements.quality.value).toBe('720p'); // volta ao padrão salvo
     expect(store.audioOnlySites).toEqual(['outro.com']);
+    expect(elements['active-flags'].hidden).toBe(true);
     elements['audio-only-site'].checked = true;
     elements['audio-only-site'].dispatch('change');
     expect(store.audioOnlySites).toEqual(['outro.com', 'www.youtube.com']);
     expect(elements.quality.value).toBe('audio');
+  });
+
+  it('menus ⋯: abrir um fecha o outro', () => {
+    const [a, b] = cards().map((card) => (card.children[1] as FakeElement).children[1] as FakeElement);
+    a.open = true;
+    a.dispatch('toggle');
+    b.open = true;
+    b.dispatch('toggle');
+    expect([a.open, b.open]).toEqual([false, true]);
+    b.open = false;
+    b.dispatch('toggle'); // fechar não mexe nos outros
+    expect([a.open, b.open]).toEqual([false, false]);
   });
 
   it('card da página com thumbnail, duração e resolução; Detalhes com codecs e bitrate', () => {

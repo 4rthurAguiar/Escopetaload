@@ -49,8 +49,10 @@ const clipEnd = $<HTMLInputElement>('clip-end');
 const clipFfmpeg = $('clip-ffmpeg');
 const clipUnsupported = $('clip-unsupported');
 const clipFeedback = $('clip-feedback');
-const modeClip = $<HTMLInputElement>('mode-clip');
-const isClip = () => modeClip.checked;
+const isClip = () => !clip.hidden; // painel de recorte aberto = baixar só o trecho
+const manual = $<HTMLDetailsElement>('manual');
+const activeFlags = $('active-flags');
+const jobFooter = $('job');
 const mediaList = $('media-list');
 const probeStatus = $('probe-status');
 const drm = $('drm');
@@ -75,6 +77,8 @@ let streamDrm = false; // stream .m3u8/.mpd escolhido no sniffer tem DRM
 let jobDrm = false; // download terminou recusado por DRM
 let savedQuality: Quality = 'best'; // qualidade padrão salva (só presets, nunca format_id)
 let audioOnlySites: string[] = [];
+let manualTouched = false; // usuário abriu/fechou "Colar link manualmente": não mexer mais sozinho
+let openMenu: HTMLDetailsElement | undefined; // só um menu ⋯ aberto por vez
 
 function showDrm(): void {
   drm.hidden = !(probe?.has_drm || streamDrm || jobDrm);
@@ -114,7 +118,7 @@ async function copyUrl(url: string, btn: HTMLButtonElement): Promise<void> {
   } catch {
     btn.textContent = 'Falhou';
   }
-  setTimeout(() => (btn.textContent = 'Copiar'), 1500);
+  setTimeout(() => (btn.textContent = 'Copiar URL'), 1500);
 }
 
 /** Variantes reais da página no seletor de qualidade: uma por resolução/extensão. */
@@ -191,30 +195,39 @@ async function renderMedia(): Promise<void> {
         el('span', { className: 'card-meta' }, ...(choice.meta ? [choice.meta] : []),
           ...choice.tags.map((tag) => el('span', { className: 'tag', textContent: tag }))),
       );
-      const action = (text: string, run: (btn: HTMLButtonElement) => void) => {
-        const btn = el('button', { type: 'button', className: 'chip', textContent: text, ariaLabel: `${text}: ${choice.title}` });
-        btn.addEventListener('click', () => run(btn));
+      const menu = el('details', { className: 'card-menu' });
+      menu.addEventListener('toggle', () => {
+        if (!menu.open) return;
+        if (openMenu && openMenu !== menu) openMenu.open = false;
+        openMenu = menu;
+      });
+      const action = (text: string, run: (btn: HTMLButtonElement) => void, className = 'menu-item') => {
+        const btn = el('button', { type: 'button', className, textContent: text, ariaLabel: `${text}: ${choice.title}` });
+        btn.addEventListener('click', () => {
+          if (className === 'menu-item' && text !== 'Copiar URL') menu.open = false; // Copiar fica aberto para mostrar "Copiado!"
+          run(btn);
+        });
         return btn;
       };
-      return el('div', { className: 'card' },
-        el('label', { className: 'card-main', title: choice.url }, input, ...thumbs, info),
-        el('div', { className: 'card-actions' },
-          action('Baixar', () => (choose(), startDownload())),
-          action('Áudio', () => (choose(), startDownload('audio'))),
-          action('Recortar', () => {
-            choose();
-            modeClip.checked = true;
-            clip.hidden = false;
-            clipStart.focus();
-          }),
-          action('Copiar', (btn) => void copyUrl(choice.url, btn)),
+      menu.append(
+        el('summary', { ariaLabel: `Mais ações: ${choice.title}`, title: 'Mais ações', textContent: '⋯' }),
+        el('div', { className: 'menu' },
+          action('Só áudio (MP3)', () => (choose(), startDownload('audio'))),
+          action('Recortar trecho', () => (choose(), openClip())),
+          action('Copiar URL', (btn) => void copyUrl(choice.url, btn)),
           action('Detalhes', () => showDetails(choice)),
         ),
+      );
+      return el('div', { className: 'card' },
+        el('label', { className: 'card-main', title: choice.url }, input, ...thumbs, info),
+        el('div', { className: 'card-actions' }, action('Baixar', () => (choose(), startDownload()), 'chip main'), menu),
       );
     }),
   );
   showDrm();
   redetect.hidden = probe === undefined || choices.length > 0;
+  // Sem nada detectado (ou aba sem URL válida) o caminho é colar o link; com mídias, os cards bastam
+  if (!manualTouched && probe !== undefined) manual.open = !choices.length;
   probeStatus.textContent = probe === undefined ? 'Analisando a página...' : choices.length ? '' : 'Nenhuma mídia detectada nesta aba.';
 }
 
@@ -266,6 +279,7 @@ function updatePlatform(): void {
 function render(job: JobState): void {
   const active = !TERMINAL.includes(job.status);
   const percent = job.status === 'error' ? 100 : job.percent;
+  jobFooter.hidden = false; // rodapé só aparece depois do primeiro download
   bar.style.width = `${percent}%`;
   bar.className = job.status;
   progress.setAttribute('aria-valuenow', String(Math.round(percent)));
@@ -322,6 +336,7 @@ async function init(): Promise<void> {
   audioOnlyRow.hidden = !pageUrl;
   audioOnlySite.checked = !!pageUrl && audioOnlySites.includes(hostname(pageUrl));
   if (audioOnlySite.checked) quality.value = 'audio';
+  renderFlags();
   updatePlatform();
   if (pageUrl) void runProbe();
   else {
@@ -351,11 +366,29 @@ redetect.addEventListener('click', async () => {
   if (pageUrl) void runProbe();
 });
 
-document.querySelectorAll('input[name="mode"]').forEach((radio) =>
-  radio.addEventListener('change', () => {
-    clip.hidden = !isClip();
-  }),
-);
+function openClip(): void {
+  clip.hidden = false;
+  clipStart.focus();
+}
+
+$('manual-summary').addEventListener('click', () => (manualTouched = true));
+$('manual-clip').addEventListener('click', openClip);
+$('clip-close').addEventListener('click', () => (clip.hidden = true));
+$('clip-download').addEventListener('click', () => startDownload());
+
+/** Tags discretas do que está ligado no ⚙, para não precisar abri-lo. */
+function renderFlags(): void {
+  const flags = [
+    useCookies.checked && 'Cookies ativos',
+    audioOnlySite.checked && 'Só áudio neste site',
+    prefContainer.value === 'mkv' && 'MKV',
+    prefSubtitles.checked && 'Legendas',
+  ].filter((flag): flag is string => !!flag);
+  activeFlags.replaceChildren(...flags.map((flag) => el('span', { className: 'tag', textContent: flag })));
+  activeFlags.hidden = !flags.length;
+}
+// use-cookies chama renderFlags depois de a permissão responder
+[audioOnlySite, prefContainer, prefSubtitles].forEach((input) => input.addEventListener('change', renderFlags));
 
 /** Mostra na hora como o tempo foi entendido: "1900" vira "19:00". */
 function normalizeTime(input: HTMLInputElement): void {
@@ -422,6 +455,7 @@ useCookies.addEventListener('change', async () => {
   if (useCookies.checked) {
     useCookies.checked = await chrome.permissions.request({ permissions: ['cookies'] });
   }
+  renderFlags();
   await chrome.storage.local.set({ useCookies: useCookies.checked });
 });
 

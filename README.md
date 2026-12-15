@@ -41,9 +41,9 @@ O aplicativo desktop original (CustomTkinter) continua em `meu_video_downloader/
 
 - **YouTube:** vídeos, Shorts, lives gravadas, embeds e links `youtu.be`. **Instagram:** Reels, Posts de vídeo e IGTV.
 - **Outros sites:** qualquer página `http(s)` suportada pelo `yt-dlp` (1.000+ sites) e streams diretos `.m3u8` (HLS), `.mpd` (DASH), `.mp4`, `.webm` e `.m4a` detectados na aba. O ícone mostra quantas mídias foram detectadas; se a lista vier vazia, use **Não achou o vídeo? Recarregar detecção**. Conteúdo com **DRM** é sinalizado e não é baixado.
-- **Cards de mídia:** cada mídia detectada mostra thumbnail, título, duração/tamanho e tags (`1080p`, `HLS`, `DASH`, `MP4`, `Spalla`, `AO VIVO`, `Áudio`), com botões rápidos **Baixar**, **Áudio** (MP3), **Recortar**, **Copiar** (URL) e **Detalhes** (resolução, codecs, bitrate, tamanho, idiomas, headers e URL).
+- **Cards de mídia:** cada mídia detectada mostra thumbnail, título, duração/tamanho e tags (`1080p`, `HLS`, `DASH`, `MP4`, `Spalla`, `AO VIVO`, `Áudio`), com o botão **Baixar** e o menu **⋯** (**Só áudio (MP3)**, **Recortar trecho**, **Copiar URL** e **Detalhes**: resolução, codecs, bitrate, tamanho, idiomas, headers e URL). O recorte abre um painel só quando pedido, e **Colar link manualmente** abre sozinho quando a aba não tem mídia detectada.
 - **Qualidade:** Melhor, 1080p, 720p, 480p, Apenas Áudio (MP3) ou um formato exato detectado na página (grupo **Formatos detectados**).
-- **Preferências (⚙, salvas no navegador):** container MP4/MKV, idiomas de áudio preferidos (sem falhar se não houver a faixa), priorizar áudio original, legendas embutidas com idiomas, limite de 2 MB/s em URLs do YouTube e **Sempre baixar apenas áudio neste site**.
+- **Preferências (⚙, salvas no navegador):** cookies da sessão, container MP4/MKV, idiomas de áudio preferidos (sem falhar se não houver a faixa), priorizar áudio original, legendas embutidas com idiomas, limite de 2 MB/s em URLs do YouTube e **Sempre baixar apenas áudio neste site**.
 
 ### 🔒 Por que a extensão pede acesso a todos os sites (`<all_urls>` + `webRequest`)
 

@@ -17,6 +17,8 @@
       <fieldset class="prefs">
         <legend>Preferências de download</legend>
         <p class="hint">Salvas automaticamente. A qualidade escolhida no popup também fica salva como padrão.</p>
+        <label class="check"><input id="use-cookies" type="checkbox" /> Usar cookies da sessão</label>
+        <label id="audio-only-row" class="check" hidden><input id="audio-only-site" type="checkbox" /> Sempre baixar apenas áudio neste site</label>
         <label for="pref-container">Container de vídeo</label>
         <select id="pref-container">
           <option value="mp4">MP4</option>
@@ -41,6 +43,18 @@
     </div>
 
     <main>
+      <div class="toolbar">
+        <label for="quality">Qualidade</label>
+        <select id="quality">
+          <option value="best">Melhor Qualidade (best)</option>
+          <option value="1080p">1080p</option>
+          <option value="720p">720p</option>
+          <option value="480p">480p</option>
+          <option value="audio">Apenas Áudio (MP3)</option>
+        </select>
+      </div>
+      <div id="active-flags" class="flags" aria-label="Opções ativas" hidden></div>
+
       <fieldset id="media" class="media">
         <legend>Mídias nesta aba</legend>
         <p id="probe-status" class="hint" aria-live="polite"></p>
@@ -49,26 +63,12 @@
         <button id="redetect" type="button" class="secondary" hidden>Não achou o vídeo? Recarregar detecção</button>
       </fieldset>
 
-      <label for="url">URL do Vídeo <span id="platform" class="badge" hidden></span></label>
-      <input id="url" type="text" placeholder="Cole o link do vídeo (YouTube, Instagram ou outro site)" />
-
-      <label for="quality">Qualidade / Formato</label>
-      <select id="quality">
-        <option value="best">Melhor Qualidade (best)</option>
-        <option value="1080p">1080p</option>
-        <option value="720p">720p</option>
-        <option value="480p">480p</option>
-        <option value="audio">Apenas Áudio (MP3)</option>
-      </select>
-      <label id="audio-only-row" class="check" hidden><input id="audio-only-site" type="checkbox" /> Sempre baixar apenas áudio neste site</label>
-
-      <fieldset class="segmented">
-        <legend>Modo de download</legend>
-        <label><input type="radio" name="mode" value="full" checked /> Completo</label>
-        <label><input id="mode-clip" type="radio" name="mode" value="clip" /> Trecho</label>
-      </fieldset>
-
-      <div id="clip" class="clip" hidden>
+      <section id="clip" class="clip" aria-labelledby="clip-title" hidden>
+        <div class="clip-head">
+          <h2 id="clip-title">Recortar trecho</h2>
+          <button id="clip-download" type="button" class="chip main">Baixar trecho</button>
+          <button id="clip-close" type="button" class="icon-btn" aria-label="Fechar recorte e voltar ao download completo">✕</button>
+        </div>
         <div class="clip-row">
           <label id="clip-start-label" for="clip-start">Início</label>
           <input id="clip-start" type="text" placeholder="00:00" autocomplete="off" />
@@ -83,16 +83,26 @@
         <p id="clip-unsupported" class="hint warn" hidden>O backend conectado é antigo e não suporta recorte de trecho. Atualize ou reinicie o backend, ou troque a porta em ⚙.</p>
         <p id="clip-ffmpeg" class="hint warn" hidden>O recorte de trecho precisa do FFmpeg instalado no backend.</p>
         <p id="clip-feedback" class="hint" aria-live="polite"></p>
-      </div>
+      </section>
 
-      <label class="check"><input id="use-cookies" type="checkbox" /> Usar cookies da sessão</label>
+      <details id="manual" class="manual">
+        <summary id="manual-summary">Colar link manualmente</summary>
+        <div class="manual-body">
+          <label for="url">URL do Vídeo <span id="platform" class="badge" hidden></span></label>
+          <input id="url" type="text" placeholder="Cole o link do vídeo (YouTube, Instagram ou outro site)" />
+          <div class="manual-actions">
+            <button id="manual-clip" type="button" class="chip">Recortar trecho</button>
+            <button id="download" type="button" class="primary">Baixar</button>
+          </div>
+        </div>
+      </details>
 
-      <button id="download" class="primary">Baixar</button>
-
-      <div class="progress" role="progressbar" aria-label="Progresso do download" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
-        <div id="bar"></div>
-      </div>
-      <p id="status" aria-live="polite">Aguardando link para download...</p>
+      <footer id="job" hidden>
+        <div class="progress" role="progressbar" aria-label="Progresso do download" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+          <div id="bar"></div>
+        </div>
+        <p id="status" aria-live="polite"></p>
+      </footer>
     </main>
 
     <dialog id="details" aria-labelledby="details-title">

@@ -43,6 +43,71 @@ def get_ffmpeg_path() -> Optional[str]:
     return shutil.which("ffmpeg")
 
 
+def write_cookiefile(cookies_netscape: Optional[str]) -> Optional[str]:
+    """Grava os cookies Netscape num temporário (o chamador apaga) ou devolve None se não houver cookies."""
+    if not cookies_netscape:
+        return None
+    # mkstemp cria o arquivo com permissão 0600; fica fora do diretório do job para nunca ser servido
+    fd, cookiefile = tempfile.mkstemp(prefix="escopetaload-cookies-", suffix=".txt")
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(cookies_netscape)
+    return cookiefile
+
+
+def summarize_info(info: Dict[str, Any]) -> Dict[str, Any]:
+    """Reduz o info_dict do yt-dlp ao que o popup mostra (o original tem centenas de campos)."""
+    formats = info.get("formats") or []
+    return {
+        "title": info.get("title"),
+        "thumbnail": info.get("thumbnail"),
+        "duration": info.get("duration"),
+        "is_live": bool(info.get("is_live")),
+        # _has_drm vem do yt-dlp, que já tira da lista os formatos com DRM
+        "has_drm": bool(info.get("_has_drm")) or any(f.get("has_drm") is True for f in formats),
+        "formats": [
+            {
+                "format_id": f.get("format_id"),
+                "ext": f.get("ext"),
+                "height": f.get("height"),
+                "resolution": f.get("resolution"),
+                "vcodec": f.get("vcodec"),
+                "acodec": f.get("acodec"),
+                "filesize": f.get("filesize") or f.get("filesize_approx"),
+            }
+            for f in formats
+        ],
+        "audio_langs": sorted({f["language"] for f in formats if f.get("language") and f.get("acodec") != "none"}),
+        "subtitles": sorted(info.get("subtitles") or {}),
+    }
+
+
+def probe(url: str, cookies_netscape: Optional[str] = None, headers: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
+    """Extrai os metadados da URL sem baixar nada."""
+    cookiefile = write_cookiefile(cookies_netscape)
+    opts: Dict[str, Any] = {
+        "quiet": True,
+        "no_warnings": True,
+        "noplaylist": True,
+        "extract_flat": False,
+        # Vídeo só com DRM vira aviso em vez de erro: o info volta com _has_drm para o popup avisar
+        "ignore_no_formats_error": True,
+    }
+    if cookiefile:
+        opts["cookiefile"] = cookiefile
+    if headers:
+        opts["http_headers"] = headers
+    try:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(url, download=False) or {}
+    finally:
+        if cookiefile:
+            os.remove(cookiefile)
+    # shortcut: página com vários vídeos mostra só o primeiro; listar todos quando o popup tiver seletor (Fase 2)
+    if info.get("_type") == "playlist" and info.get("entries"):
+        info = next((e for e in info["entries"] if e), {})
+    return summarize_info(info)
+
+
 class VideoDownloader:
     """
     Controlador de downloads utilizando a engine yt-dlp.
@@ -135,6 +200,7 @@ class VideoDownloader:
         start_time: Optional[float] = None,
         end_time: Optional[float] = None,
         progress_file: Optional[str] = None,
+        headers: Optional[Dict[str, str]] = None,
     ) -> Dict[str, Any]:
         """Gera o dicionário de opções para o YoutubeDL."""
         clip = start_time is not None or end_time is not None
@@ -177,6 +243,10 @@ class VideoDownloader:
         if cookiefile:
             ydl_opts["cookiefile"] = cookiefile
 
+        if headers:
+            # Referer/Origin/User-Agent capturados pelo sniffer: CDNs de streams diretos costumam exigi-los
+            ydl_opts["http_headers"] = headers
+
         if clip:
             ranges = yt_dlp.utils.download_range_func(None, [(start, end)])
 
@@ -209,6 +279,7 @@ class VideoDownloader:
         cookies_netscape: Optional[str] = None,
         start_time: Optional[float] = None,
         end_time: Optional[float] = None,
+        headers: Optional[Dict[str, str]] = None,
     ) -> Dict[str, str]:
         """
         Executa o download do vídeo a partir da URL (inteiro ou só o trecho start_time..end_time, em segundos).
@@ -223,12 +294,7 @@ class VideoDownloader:
             else:
                 self.progress_callback(0.0, "Iniciando conexão e obtendo informações...")
 
-        cookiefile = None
-        if cookies_netscape:
-            # mkstemp cria o arquivo com permissão 0600; fica fora do diretório do job para nunca ser servido
-            fd, cookiefile = tempfile.mkstemp(prefix="escopetaload-cookies-", suffix=".txt")
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                f.write(cookies_netscape)
+        cookiefile = write_cookiefile(cookies_netscape)
 
         # O yt-dlp não emite progresso enquanto o FFmpeg corta: lemos o `-progress` do FFmpeg numa thread
         progress_file, stop, watcher = None, threading.Event(), None
@@ -239,7 +305,7 @@ class VideoDownloader:
             watcher = threading.Thread(target=self._watch_progress, args=(progress_file, stop), daemon=True)
 
         try:
-            opts = self._get_options(quality, cookiefile, start_time, end_time, progress_file)
+            opts = self._get_options(quality, cookiefile, start_time, end_time, progress_file, headers)
             if watcher:
                 watcher.start()
             with yt_dlp.YoutubeDL(opts) as ydl:

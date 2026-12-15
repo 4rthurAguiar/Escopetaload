@@ -2,7 +2,7 @@
 
 <div align="center">
   <img src="assets/icon.png" width="128" height="128" alt="Logo EscopetaLoad" />
-  <p><strong>Downloader moderno e descomplicado de vídeos e áudios para YouTube e Instagram.</strong></p>
+  <p><strong>Downloader moderno e descomplicado de vídeos e áudios para YouTube, Instagram e muitos outros sites.</strong></p>
 </div>
 
 ---
@@ -30,7 +30,7 @@ O **EscopetaLoad** é uma **extensão de navegador (Manifest V3)** para Chrome, 
 
 - **100% local e gratuito:** nada de servidor, nuvem ou conta. O backend só aceita conexões da própria máquina.
 - **Sem `.exe`:** sem alertas do Windows Defender / SmartScreen. O backend roda com o Python da `.venv`, em segundo plano e sem janela.
-- A extensão captura a URL da aba ativa (YouTube/Instagram), mostra o progresso em tempo real e entrega o arquivo pelo gerenciador de downloads do navegador.
+- A extensão captura a URL da aba ativa (YouTube, Instagram ou outro site), detecta os vídeos que a página carrega, mostra o progresso em tempo real e entrega o arquivo pelo gerenciador de downloads do navegador.
 - Cookies só são usados se você ativar **Usar cookies da sessão**. Eles vão da extensão ao backend em formato Netscape, num arquivo temporário apagado logo após o download.
 
 O aplicativo desktop original (CustomTkinter) continua em `meu_video_downloader/` como legado.
@@ -40,6 +40,11 @@ O aplicativo desktop original (CustomTkinter) continua em `meu_video_downloader/
 ## ✨ Funcionalidades
 
 - **YouTube:** vídeos, Shorts, lives gravadas, embeds e links `youtu.be`. **Instagram:** Reels, Posts de vídeo e IGTV.
+- **Outros sites:** qualquer página `http(s)` suportada pelo `yt-dlp` (1.000+ sites) e streams diretos `.m3u8` (HLS), `.mpd` (DASH), `.mp4`, `.webm` e `.m4a` detectados na aba. O ícone mostra quantas mídias foram detectadas; se a lista vier vazia, use **Não achou o vídeo? Recarregar detecção**. Conteúdo com **DRM** é sinalizado e não é baixado.
+
+### 🔒 Por que a extensão pede acesso a todos os sites (`<all_urls>` + `webRequest`)
+
+Para detectar vídeos em qualquer site, a extensão observa (só lê, nunca altera nem bloqueia) as respostas de rede da aba e anota as que são mídia. A lista fica apenas na memória do navegador (`chrome.storage.session`, apagada ao fechar o navegador ou a aba) e só sai dele quando você clica em **Baixar**, e mesmo assim exclusivamente para o seu backend local em `127.0.0.1`/`localhost`. Nada é enviado para servidores externos. O backend recusa URLs da rede local (`localhost`, IPs privados, link-local etc.) para não ser usado como ponte até ela.
 - **Qualidades:** *Melhor Qualidade*, *720p* e *Apenas Áudio (MP3)* (192 kbps). A última escolha é lembrada.
 - **Download em segundo plano:** continua mesmo com o popup fechado. O ícone mostra o progresso (`%`, `✓`, `!`) e uma notificação avisa ao concluir.
 
@@ -107,8 +112,9 @@ Se downloads do YouTube começarem a falhar, atualize o `yt-dlp` primeiro: o You
 
 | Método | Rota | Descrição |
 |---|---|---|
-| `GET` | `/api/health` | `{ status, ffmpeg, yt_dlp_version }` |
-| `POST` | `/api/downloads` | `{ url, quality: "best" \| "720p" \| "audio", cookies_netscape?, start_time?, end_time? }` (trecho em segundos, requer FFmpeg) → `202 { job_id }` |
+| `GET` | `/api/health` | `{ status, ffmpeg, clip, probe, yt_dlp_version }` |
+| `POST` | `/api/probe` | `{ url, cookies_netscape?, headers? }` → `{ title, thumbnail, duration, is_live, has_drm, formats[], audio_langs[], subtitles[] }` (cache de 60s) |
+| `POST` | `/api/downloads` | `{ url, quality: "best" \| "720p" \| "audio", cookies_netscape?, start_time?, end_time?, headers? }` (trecho em segundos, requer FFmpeg; `headers` aceita só `Referer`, `Origin` e `User-Agent`) → `202 { job_id }` |
 | `GET` | `/api/downloads/{id}/events` | SSE com `{ status, percent, message, title?, filename?, error? }` até `completed`/`error` |
 | `GET` | `/api/downloads/{id}/file` | Entrega o arquivo e apaga os temporários do job |
 | `DELETE` | `/api/downloads/{id}` | Cancela o job e limpa os temporários |

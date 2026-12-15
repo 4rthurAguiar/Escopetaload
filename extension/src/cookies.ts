@@ -1,6 +1,6 @@
 /** Exportação opcional dos cookies da sessão no formato Netscape aceito pelo yt-dlp. */
 
-import { isYoutubeUrl } from './validators';
+import { isInstagramUrl, isYoutubeUrl } from './validators';
 
 export function toNetscape(cookies: chrome.cookies.Cookie[]): string {
   const lines = cookies.map((c) =>
@@ -18,7 +18,8 @@ export function toNetscape(cookies: chrome.cookies.Cookie[]): string {
   return ['# Netscape HTTP Cookie File', ...lines, ''].join('\n');
 }
 
-export async function getCookiesNetscape(url: string): Promise<string> {
-  const domain = isYoutubeUrl(url) ? 'youtube.com' : 'instagram.com';
-  return toNetscape(await chrome.cookies.getAll({ domain }));
+/** Só YouTube/Instagram têm permissão de cookies: outros sites seguem sem (undefined). */
+export async function getCookiesNetscape(url: string): Promise<string | undefined> {
+  const domain = isYoutubeUrl(url) ? 'youtube.com' : isInstagramUrl(url) ? 'instagram.com' : null;
+  return domain ? toNetscape(await chrome.cookies.getAll({ domain })) : undefined;
 }

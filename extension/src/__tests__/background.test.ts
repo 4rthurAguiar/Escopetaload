@@ -3,7 +3,12 @@ import type { JobState, StartMessage } from '../types';
 
 // Service worker com chrome.* e fetch simulados: o recorte nunca pode virar download completo em silêncio
 let listener: (msg: StartMessage) => void;
+let onHeaders: (d: Partial<chrome.webRequest.OnHeadersReceivedDetails>) => void;
+let onRemoved: (tabId: number) => void;
 let state: JobState | undefined;
+let session: Record<string, unknown> = {};
+let badge = '';
+let activeTab = 1;
 const fetchMock = vi.fn();
 
 vi.stubGlobal('fetch', fetchMock);
@@ -11,11 +16,24 @@ vi.stubGlobal('chrome', {
   runtime: { onMessage: { addListener: (fn: typeof listener) => (listener = fn) } },
   storage: {
     local: { get: async () => ({}) },
-    session: { set: async ({ job }: { job: JobState }) => void (state = job) },
+    session: {
+      get: async (key: string) => (key in session ? { [key]: session[key] } : {}),
+      set: async (items: Record<string, unknown>) => {
+        Object.assign(session, items);
+        if (items.job) state = items.job as JobState;
+      },
+      remove: async (key: string) => void delete session[key],
+    },
   },
-  action: { setBadgeText: async () => {}, setBadgeBackgroundColor: async () => {} },
+  action: { setBadgeText: async ({ text }: { text: string }) => void (badge = text), setBadgeBackgroundColor: async () => {} },
   notifications: { create: () => {} },
   downloads: { download: async () => {} },
+  webRequest: { onHeadersReceived: { addListener: (fn: typeof onHeaders) => (onHeaders = fn) } },
+  tabs: {
+    query: async () => [{ id: activeTab }],
+    onRemoved: { addListener: (fn: typeof onRemoved) => (onRemoved = fn) },
+    onActivated: { addListener: () => {} },
+  },
 });
 await import('../background');
 
@@ -29,6 +47,7 @@ async function settle(): Promise<JobState | undefined> {
 describe('background: proteção do recorte', () => {
   beforeEach(() => {
     state = undefined;
+    session = {};
     fetchMock.mockReset();
   });
 
@@ -57,5 +76,56 @@ describe('background: proteção do recorte', () => {
     const [url, init] = fetchMock.mock.calls[0];
     expect(url).toBe('http://127.0.0.1:8765/api/downloads');
     expect(JSON.parse(init.body)).toEqual({ url: clipMsg.url, quality: 'best' });
+  });
+});
+
+describe('background: sniffer de mídias', () => {
+  const media = (tabId: number, url: string, type = 'other') =>
+    onHeaders({ tabId, type: type as chrome.webRequest.ResourceType, url, initiator: 'https://site.com', responseHeaders: [] });
+  const stored = (tabId: number) => ((session[`media_${tabId}`] ?? []) as { url: string }[]).map((m) => m.url);
+
+  beforeEach(() => {
+    session = {};
+    badge = '';
+    activeTab = 1;
+    state = undefined;
+    fetchMock.mockReset();
+  });
+
+  it('guarda por aba, deduplica, conta no badge e limpa ao navegar/fechar', async () => {
+    media(1, 'https://cdn.site.com/a/master.m3u8?token=1');
+    media(1, 'https://cdn.site.com/a/master.m3u8?token=2'); // mesma mídia, outro token
+    media(1, 'https://cdn.site.com/b/video.mp4');
+    media(1, 'https://site.com/app.js');
+    media(2, 'https://outro.com/v.webm');
+    media(-1, 'https://cdn.site.com/sem-aba.mp4');
+    await vi.waitFor(() => expect(stored(2)).toHaveLength(1));
+    expect(badge).toBe('2');
+    expect(stored(1)).toEqual(['https://cdn.site.com/a/master.m3u8?token=1', 'https://cdn.site.com/b/video.mp4']);
+    expect(stored(2)).toEqual(['https://outro.com/v.webm']);
+
+    media(1, 'https://site.com/outra-pagina', 'main_frame');
+    await vi.waitFor(() => expect(badge).toBe(''));
+    expect(stored(1)).toEqual([]);
+
+    onRemoved(2);
+    await vi.waitFor(() => expect(session).not.toHaveProperty('media_2'));
+  });
+
+  it('não sobrescreve o badge de um download em andamento', async () => {
+    session.job = { status: 'downloading', percent: 40, message: '' };
+    badge = '40%';
+    media(1, 'https://cdn.site.com/v.mp4');
+    await vi.waitFor(() => expect(stored(1)).toHaveLength(1));
+    expect(badge).toBe('40%');
+  });
+
+  it('envia os headers capturados junto com o download', async () => {
+    fetchMock.mockResolvedValueOnce(new Response('{"detail":"parou aqui"}', { status: 400 }));
+    const headers = { Referer: 'https://site.com/', Origin: 'https://site.com' };
+    listener({ type: 'start', url: 'https://cdn.site.com/v.m3u8', quality: 'best', useCookies: true, headers });
+    await vi.waitFor(() => expect(state?.status).toBe('error'));
+    // cookies só existem para YouTube/Instagram: URL genérica não manda cookies_netscape
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({ url: 'https://cdn.site.com/v.m3u8', quality: 'best', headers });
   });
 });

@@ -8,7 +8,7 @@ import math
 import re
 import time
 from contextlib import asynccontextmanager
-from typing import Literal, Optional
+from typing import Any, Dict, Literal, Optional, Tuple
 
 import yt_dlp
 from fastapi import APIRouter, FastAPI, HTTPException
@@ -18,14 +18,16 @@ from pydantic import BaseModel, Field
 from starlette.background import BackgroundTask
 
 import jobs
-from downloader import get_ffmpeg_path
-from validators import is_valid_url
+from downloader import get_ffmpeg_path, probe
+from validators import is_valid_url, safe_headers
 
 ALLOWED_ORIGIN_REGEX = r"^(chrome-extension|moz-extension)://[^/]+$|^http://(localhost|127\.0\.0\.1)(:\d+)?$"
 POLL_SECONDS = 0.3
 # Reenvia o estado mesmo sem mudança para manter vivo o service worker MV3 (encerrado após ~30s ocioso)
 HEARTBEAT_SECONDS = 10.0
 SWEEP_SECONDS = 60.0
+PROBE_CACHE_SECONDS = 60.0
+INVALID_URL = "URL inválida ou não permitida! Use um link http(s) de um site público."
 
 
 @asynccontextmanager
@@ -60,6 +62,31 @@ class DownloadRequest(BaseModel):
     # Trecho em segundos; ambos None = download completo
     start_time: Optional[float] = None
     end_time: Optional[float] = None
+    # Referer/Origin/User-Agent capturados pelo sniffer da extensão
+    headers: Optional[Dict[str, str]] = None
+
+
+class ProbeRequest(BaseModel):
+    url: str = Field(max_length=2048)
+    cookies_netscape: Optional[str] = Field(None, max_length=1_000_000)
+    headers: Optional[Dict[str, str]] = None
+
+
+# Chave inclui cookies/headers: a mesma URL pode ter outro resultado logado; valor = (expira_em, resultado)
+probe_cache: Dict[Tuple[Any, ...], Tuple[float, Dict[str, Any]]] = {}
+
+
+def clean_request(url: str, headers: Optional[Dict[str, str]]) -> Tuple[str, Optional[Dict[str, str]]]:
+    """Valida URL (com proteção contra SSRF) e headers; devolve a URL com scheme e os headers normalizados."""
+    url = url.strip()
+    if not is_valid_url(url):
+        raise HTTPException(400, INVALID_URL)
+    if not re.match(r"^https?://", url, re.IGNORECASE):
+        url = "https://" + url
+    try:
+        return url, safe_headers(headers)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
 
 
 def get_job(job_id: str) -> jobs.Job:
@@ -76,17 +103,15 @@ def health():
         "status": "ok",
         "ffmpeg": bool(get_ffmpeg_path()),
         "clip": True,
+        # "probe" anuncia POST /api/probe, headers do sniffer e URLs de qualquer site público
+        "probe": True,
         "yt_dlp_version": yt_dlp.version.__version__,
     }
 
 
 @router.post("", status_code=202)
 def create_download(req: DownloadRequest):
-    url = req.url.strip()
-    if not is_valid_url(url):
-        raise HTTPException(400, "URL inválida! Insira um link válido do YouTube ou Instagram.")
-    if not re.match(r"^https?://", url, re.IGNORECASE):
-        url = "https://" + url
+    url, headers = clean_request(req.url, req.headers)
     start, end = req.start_time, req.end_time
     if any(t is not None and (not math.isfinite(t) or t < 0) for t in (start, end)):
         raise HTTPException(400, "Tempo inválido: use segundos não negativos.")
@@ -96,7 +121,25 @@ def create_download(req: DownloadRequest):
         raise HTTPException(400, "O tempo final deve ser maior que o tempo inicial.")
     if (start is not None or end is not None) and not get_ffmpeg_path():
         raise HTTPException(400, "Recorte de trecho requer FFmpeg instalado.")
-    return {"job_id": jobs.create(url, req.quality, req.cookies_netscape, start, end).id}
+    return {"job_id": jobs.create(url, req.quality, req.cookies_netscape, start, end, headers).id}
+
+
+@app.post("/api/probe")
+def probe_media(req: ProbeRequest):
+    url, headers = clean_request(req.url, req.headers)
+    key = (url, req.cookies_netscape, tuple(sorted((headers or {}).items())))
+    now = time.monotonic()
+    # Rotas síncronas rodam em threads: list() copia de uma vez e pop() tolera outra thread ter removido
+    for old in [k for k, (expires, _) in list(probe_cache.items()) if expires <= now]:
+        probe_cache.pop(old, None)
+    if key in probe_cache:
+        return probe_cache[key][1]
+    try:
+        result = probe(url, req.cookies_netscape, headers)
+    except Exception as exc:
+        raise HTTPException(422, jobs.ANSI_RE.sub("", str(exc)).strip() or "Não foi possível analisar a URL.")
+    probe_cache[key] = (now + PROBE_CACHE_SECONDS, result)
+    return result
 
 
 @router.get("/{job_id}/events")

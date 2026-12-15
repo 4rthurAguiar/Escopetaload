@@ -25,8 +25,16 @@
     </div>
 
     <main>
+      <fieldset id="media" class="media">
+        <legend>Mídias nesta aba</legend>
+        <p id="probe-status" class="hint" aria-live="polite"></p>
+        <p id="drm" class="hint warn" role="alert" hidden>⚠ Conteúdo protegido por DRM. O EscopetaLoad não baixa nem tenta contornar essa proteção.</p>
+        <div id="media-list"></div>
+        <button id="redetect" type="button" class="secondary" hidden>Não achou o vídeo? Recarregar detecção</button>
+      </fieldset>
+
       <label for="url">URL do Vídeo <span id="platform" class="badge" hidden></span></label>
-      <input id="url" type="text" placeholder="Cole o link do YouTube ou Instagram" />
+      <input id="url" type="text" placeholder="Cole o link do vídeo (YouTube, Instagram ou outro site)" />
 
       <label for="quality">Qualidade / Formato</label>
       <select id="quality">

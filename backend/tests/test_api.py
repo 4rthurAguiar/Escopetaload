@@ -1,5 +1,5 @@
 """
-Testes da API: health, validação, fluxo job + SSE + arquivo + limpeza, cancelamento e TTL.
+Testes da API: health, validação, fluxo job + SSE + arquivo + limpeza, cancelamento, TTL, probe e headers.
 """
 
 import json
@@ -16,7 +16,7 @@ import jobs
 VALID_URL = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
 
 
-def fake_download(self, url, quality="best", cookies_netscape=None, start_time=None, end_time=None):
+def fake_download(self, url, quality="best", cookies_netscape=None, start_time=None, end_time=None, headers=None):
     """Substitui o yt-dlp: reporta progresso e grava um arquivo no diretório do job."""
     self.progress_callback(50.0, "Baixando [MP4]: 50.0%")
     path = os.path.join(self.output_dir, "Teste [dQw4w9WgXcQ].mp4")
@@ -46,10 +46,12 @@ class TestApi(unittest.TestCase):
         self.assertEqual(body["status"], "ok")
         self.assertIsInstance(body["ffmpeg"], bool)
         self.assertIs(body["clip"], True)
+        self.assertIs(body["probe"], True)
         self.assertTrue(body["yt_dlp_version"])
 
     def test_rejects_invalid_url_and_quality(self):
-        self.assertEqual(self.client.post("/api/downloads", json={"url": "https://google.com"}).status_code, 400)
+        for url in ("http://127.0.0.1:8765/api/health", "file:///etc/passwd", "texto aleatorio"):
+            self.assertEqual(self.client.post("/api/downloads", json={"url": url}).status_code, 400, url)
         self.assertEqual(self.client.post("/api/downloads", json={"url": VALID_URL, "quality": "4k"}).status_code, 422)
 
     @patch.object(app_module, "get_ffmpeg_path", return_value="/usr/bin/ffmpeg")
@@ -67,7 +69,7 @@ class TestApi(unittest.TestCase):
         with patch.object(jobs, "create", lambda *a: seen.append(a) or jobs.Job(id="x", dir="")):
             for times in ({"start_time": 5, "end_time": 12.5}, {"start_time": 5}, {"end_time": 12}, {}):
                 self.assertEqual(post(**times).status_code, 202, times)
-        self.assertEqual([a[3:] for a in seen], [(5, 12.5), (5, None), (None, 12), (None, None)])
+        self.assertEqual([a[3:5] for a in seen], [(5, 12.5), (5, None), (None, 12), (None, None)])
 
     def test_clip_rejects_nan_and_infinity(self):
         # O JSON do Python aceita NaN/Infinity e o pydantic deixa passar: a API precisa barrar
@@ -112,7 +114,7 @@ class TestApi(unittest.TestCase):
     def test_delete_cancels_running_job_and_cleans_dir(self):
         started, release = threading.Event(), threading.Event()
 
-        def slow_download(self, url, quality="best", cookies_netscape=None, start_time=None, end_time=None):
+        def slow_download(self, url, quality="best", cookies_netscape=None, start_time=None, end_time=None, headers=None):
             started.set()
             release.wait(5)
             self.progress_callback(10.0, "Baixando")  # dispara Cancelled
@@ -144,6 +146,54 @@ class TestApi(unittest.TestCase):
         jobs.purge_expired(now=job.created + jobs.TTL_SECONDS + 1)
         self.assertNotIn(job_id, jobs.jobs)
         self.assertFalse(os.path.exists(job.dir))
+
+    def test_download_headers_are_whitelisted_and_forwarded(self):
+        seen = []
+        with patch.object(jobs, "create", lambda *a: seen.append(a) or jobs.Job(id="x", dir="")):
+            ok = self.client.post("/api/downloads", json={
+                "url": VALID_URL, "headers": {"referer": "https://site.com/", "User-Agent": "Mozilla/5.0"}})
+            self.assertEqual(ok.status_code, 202)
+            for headers in ({"Cookie": "a=b"}, {"Referer": "https://a\r\nX-Evil: 1"}):
+                self.assertEqual(self.client.post("/api/downloads", json={"url": VALID_URL, "headers": headers}).status_code,
+                                 400, headers)
+            self.assertEqual(self.client.post("/api/downloads", json={"url": VALID_URL}).status_code, 202)
+        self.assertEqual([a[5] for a in seen], [{"Referer": "https://site.com/", "User-Agent": "Mozilla/5.0"}, None])
+
+    @patch.object(jobs.VideoDownloader, "download", autospec=True)
+    def test_headers_reach_the_downloader(self, download):
+        download.side_effect = lambda self, *a: fake_download(self, *a)
+        job_id = self.client.post("/api/downloads", json={"url": VALID_URL, "headers": {"Origin": "https://site.com"}}).json()["job_id"]
+        self.assertEqual(read_events(self.client, job_id)[-1]["status"], "completed")
+        self.assertEqual(download.call_args.args[-1], {"Origin": "https://site.com"})
+
+    def test_probe_returns_metadata_and_caches(self):
+        app_module.probe_cache.clear()
+        result = {"title": "Teste", "has_drm": False, "formats": []}
+        with patch.object(app_module, "probe", return_value=result) as probe:
+            first = self.client.post("/api/probe", json={"url": VALID_URL})
+            second = self.client.post("/api/probe", json={"url": VALID_URL})
+            self.assertEqual((first.status_code, first.json()), (200, result))
+            self.assertEqual(second.json(), result)
+            self.assertEqual(probe.call_count, 1)
+            # headers/cookies diferentes não reaproveitam o cache
+            self.client.post("/api/probe", json={"url": VALID_URL, "headers": {"Referer": "https://site.com/"}})
+            self.assertEqual(probe.call_args.args, (VALID_URL, None, {"Referer": "https://site.com/"}))
+            self.assertEqual(probe.call_count, 2)
+            # expirado: consulta de novo
+            with patch.object(app_module.time, "monotonic", return_value=app_module.time.monotonic() + 61):
+                self.client.post("/api/probe", json={"url": VALID_URL})
+            self.assertEqual(probe.call_count, 3)
+        app_module.probe_cache.clear()
+
+    def test_probe_validation_and_errors(self):
+        app_module.probe_cache.clear()
+        with patch.object(app_module, "probe", side_effect=Exception("\x1b[0;31mERROR:\x1b[0m Unsupported URL")) as probe:
+            self.assertEqual(self.client.post("/api/probe", json={"url": "http://192.168.0.1/"}).status_code, 400)
+            self.assertEqual(self.client.post("/api/probe", json={"url": VALID_URL, "headers": {"Host": "x"}}).status_code, 400)
+            probe.assert_not_called()
+            resp = self.client.post("/api/probe", json={"url": VALID_URL})
+            self.assertEqual((resp.status_code, resp.json()["detail"]), (422, "ERROR: Unsupported URL"))
+        self.assertEqual(app_module.probe_cache, {})  # erro não entra no cache
 
     def test_cors_allows_extensions_only(self):
         def preflight(origin):

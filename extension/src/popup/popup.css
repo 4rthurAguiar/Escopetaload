@@ -66,6 +66,13 @@ input:focus-visible, select:focus-visible, button:focus-visible { outline: 2px s
 .hint:empty { display: none; }
 .hint.warn { color: #fcd34d; }
 
+.media { display: flex; flex-direction: column; gap: 4px; margin: 0; padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px; }
+.media legend { font-weight: 600; padding: 0 4px; }
+#media-list { display: flex; flex-direction: column; gap: 2px; max-height: 150px; overflow-y: auto; }
+#media-list label { margin: 0; font-weight: 400; cursor: pointer; overflow-wrap: anywhere; }
+#media-list label:has(:checked) { color: var(--accent); }
+#redetect { margin-top: 2px; }
+
 .badge { padding: 1px 7px; border-radius: 6px; font-size: 11px; font-weight: 600; }
 .badge.youtube { background: #ff0033; color: #fff; }
 .badge.instagram { background: linear-gradient(45deg, #f58529, #dd2a7b, #8134af); color: #fff; }

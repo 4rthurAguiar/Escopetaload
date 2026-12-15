@@ -1,11 +1,14 @@
 /**
  * Service worker: cria o job no backend, acompanha o SSE, atualiza badge e dispara o download.
- * Roda aqui (e não no popup) para o download continuar se o popup for fechado.
+ * Roda aqui (e não no popup) para o download continuar se o popup for fechado. Também hospeda o sniffer de mídias.
  */
 
 import { getCookiesNetscape } from './cookies';
+import { registerSniffer } from './sniffer';
 import { readSse } from './sse';
 import { getBackendUrl, type JobEvent, type JobState, type StartMessage } from './types';
+
+registerSniffer();
 
 chrome.runtime.onMessage.addListener((msg: StartMessage) => {
   if (msg?.type === 'start') void run(msg);
@@ -36,7 +39,7 @@ async function errorDetail(res: Response): Promise<string> {
   return `HTTP ${res.status}`;
 }
 
-async function run({ url, quality, useCookies, startTime, endTime }: StartMessage): Promise<void> {
+async function run({ url, quality, useCookies, startTime, endTime, headers }: StartMessage): Promise<void> {
   const base = await getBackendUrl();
   let jobId: string | undefined;
 
@@ -55,7 +58,7 @@ async function run({ url, quality, useCookies, startTime, endTime }: StartMessag
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       // JSON.stringify omite campos undefined: start_time/end_time só vão quando definidos
-      body: JSON.stringify({ url, quality, cookies_netscape, start_time: startTime, end_time: endTime }),
+      body: JSON.stringify({ url, quality, cookies_netscape, start_time: startTime, end_time: endTime, headers }),
     });
     if (!created.ok) throw new Error(await errorDetail(created));
     jobId = (await created.json()).job_id as string;

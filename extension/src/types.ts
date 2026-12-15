@@ -27,6 +27,25 @@ export interface StartMessage {
   /** Trecho em segundos; ambos ausentes = download completo. */
   startTime?: number;
   endTime?: number;
+  /** Referer/Origin/User-Agent capturados pelo sniffer, para streams diretos. */
+  headers?: Record<string, string>;
+}
+
+/** Mídia capturada pelo sniffer numa aba (chrome.storage.session, chave "media_<tabId>"). */
+export interface MediaItem {
+  url: string;
+  ext: string;
+  size?: number;
+  headers: Record<string, string>;
+}
+
+/** Resposta de POST /api/probe (só os campos que o popup usa). */
+export interface ProbeResult {
+  title?: string;
+  duration?: number;
+  is_live: boolean;
+  has_drm: boolean;
+  formats: unknown[];
 }
 
 export const TERMINAL: JobStatus[] = ['completed', 'error'];

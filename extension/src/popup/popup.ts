@@ -1,3 +1,5 @@
+import { getCookiesNetscape } from '../cookies';
+import { getMedia } from '../sniffer';
 import { formatTime, parseTime, validateRange } from '../time';
 import { isInstagramUrl, isValidUrl, isYoutubeUrl } from '../validators';
 import {
@@ -6,6 +8,7 @@ import {
   TERMINAL,
   getBackendUrl,
   type JobState,
+  type ProbeResult,
   type Quality,
   type StartMessage,
 } from '../types';
@@ -32,6 +35,65 @@ const clipFfmpeg = $('clip-ffmpeg');
 const clipUnsupported = $('clip-unsupported');
 const clipFeedback = $('clip-feedback');
 const isClip = () => document.querySelector<HTMLInputElement>('input[name="mode"]:checked')?.value === 'clip';
+const mediaList = $('media-list');
+const probeStatus = $('probe-status');
+const drm = $('drm');
+const redetect = $<HTMLButtonElement>('redetect');
+
+let tabId: number | undefined;
+let pageUrl = '';
+let probe: ProbeResult | null | undefined; // undefined = analisando; null = sem resultado
+let selectedHeaders: Record<string, string> | undefined;
+
+/** Lista a página (se o yt-dlp achou formatos) e as mídias que o sniffer capturou nesta aba. */
+async function renderMedia(): Promise<void> {
+  const choices: { label: string; url: string; headers?: Record<string, string> }[] = [];
+  if (probe?.formats.length) {
+    const duration = probe.duration ? ` (${formatTime(probe.duration)})` : '';
+    choices.push({ label: `Página: ${probe.title ?? pageUrl}${duration}${probe.is_live ? ' · AO VIVO' : ''}`, url: pageUrl });
+  }
+  for (const m of tabId === undefined ? [] : await getMedia(tabId)) {
+    const size = m.size ? ` · ${(m.size / 1048576).toFixed(1)} MB` : '';
+    choices.push({ label: `${m.ext.toUpperCase()}${size} · ${new URL(m.url).hostname}`, url: m.url, headers: m.headers });
+  }
+  mediaList.replaceChildren(
+    ...choices.map((choice) => {
+      const label = document.createElement('label');
+      const input = document.createElement('input');
+      input.type = 'radio';
+      input.name = 'media';
+      input.checked = choice.url === urlInput.value.trim();
+      input.addEventListener('change', () => {
+        urlInput.value = choice.url;
+        selectedHeaders = choice.headers;
+        updatePlatform();
+      });
+      label.title = choice.url;
+      label.append(input, ` ${choice.label}`);
+      return label;
+    }),
+  );
+  drm.hidden = !probe?.has_drm;
+  redetect.hidden = probe === undefined || choices.length > 0;
+  probeStatus.textContent = probe === undefined ? 'Analisando a página...' : choices.length ? '' : 'Nenhuma mídia detectada nesta aba.';
+}
+
+async function runProbe(): Promise<void> {
+  probe = undefined;
+  void renderMedia();
+  try {
+    const res = await fetch(`${await getBackendUrl()}/api/probe`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url: pageUrl, cookies_netscape: useCookies.checked ? await getCookiesNetscape(pageUrl) : undefined }),
+      signal: AbortSignal.timeout(30000),
+    });
+    probe = res.ok ? await res.json() : null;
+  } catch {
+    probe = null; // backend offline ou yt-dlp demorou demais: o sniffer ainda pode ter achado algo
+  }
+  await renderMedia();
+}
 
 function updatePlatform(): void {
   const url = urlInput.value;
@@ -80,18 +142,35 @@ async function init(): Promise<void> {
 
   const { job } = (await chrome.storage.session.get('job')) as { job?: JobState };
   if (job) render(job);
-  if (!job || TERMINAL.includes(job.status)) {
-    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-    if (tab?.url && isValidUrl(tab.url)) urlInput.value = tab.url;
-  }
+  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  tabId = tab?.id;
+  pageUrl = tab?.url && isValidUrl(tab.url) ? tab.url : '';
+  if (pageUrl && (!job || TERMINAL.includes(job.status))) urlInput.value = pageUrl;
   updatePlatform();
+  if (pageUrl) void runProbe();
+  else {
+    probe = null;
+    void renderMedia();
+  }
 }
 
 chrome.storage.session.onChanged.addListener((changes) => {
   if (changes.job?.newValue) render(changes.job.newValue as JobState);
+  if (tabId !== undefined && changes[`media_${tabId}`]) void renderMedia();
 });
 
-urlInput.addEventListener('input', updatePlatform);
+urlInput.addEventListener('input', () => {
+  selectedHeaders = undefined; // URL digitada não herda os headers da mídia capturada
+  updatePlatform();
+  void renderMedia();
+});
+
+redetect.addEventListener('click', () => {
+  if (tabId === undefined) return;
+  // Recarregar refaz as requisições de mídia; o sniffer limpa a lista antiga na navegação
+  void chrome.tabs.reload(tabId);
+  if (pageUrl) void runProbe();
+});
 
 document.querySelectorAll('input[name="mode"]').forEach((radio) =>
   radio.addEventListener('change', () => {
@@ -144,7 +223,7 @@ useCookies.addEventListener('change', async () => {
 downloadBtn.addEventListener('click', () => {
   const url = urlInput.value.trim();
   if (!isValidUrl(url)) {
-    render({ status: 'error', percent: 0, message: '', error: 'URL inválida! Insira um link válido do YouTube ou Instagram.' });
+    render({ status: 'error', percent: 0, message: '', error: 'URL inválida! Insira um link http(s) de um site público.' });
     return;
   }
   if (isClip() && !clipUnsupported.hidden) {
@@ -165,6 +244,7 @@ downloadBtn.addEventListener('click', () => {
     useCookies: useCookies.checked,
     startTime: range?.startTime,
     endTime: range?.endTime,
+    headers: selectedHeaders,
   };
   void chrome.runtime.sendMessage(msg);
 });

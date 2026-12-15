@@ -6,7 +6,7 @@ import os
 import unittest
 from unittest.mock import MagicMock, patch
 
-from downloader import VideoDownloader, parse_ffmpeg_progress
+from downloader import VideoDownloader, parse_ffmpeg_progress, probe
 
 
 def fake_ydl(mock_ydl_class, info=None, error=None, seen=None):
@@ -97,6 +97,59 @@ class TestVideoDownloader(unittest.TestCase):
         # Sem duração conhecida e sem fim: percentual indisponível
         list(dl._get_options("best", None, 10, None)["download_ranges"]({"id": "x"}, None))
         self.assertEqual(dl.target_duration, 0.0)
+
+    def test_headers_option(self):
+        dl = VideoDownloader(output_dir="out")
+        self.assertNotIn("http_headers", dl._get_options("best"))
+        headers = {"Referer": "https://site.com/"}
+        self.assertEqual(dl._get_options("best", None, None, None, None, headers)["http_headers"], headers)
+
+    @patch("yt_dlp.YoutubeDL")
+    def test_probe_summarizes_and_deletes_cookies(self, mock_ydl_class):
+        seen = {}
+        info = {
+            "title": "Aula", "thumbnail": "https://i/t.jpg", "duration": 90.5, "is_live": False, "_has_drm": None,
+            "subtitles": {"pt": [], "en": []}, "id": "x", "description": "não vai para o popup",
+            "formats": [
+                {"format_id": "hls-720", "ext": "mp4", "height": 720, "resolution": "1280x720", "vcodec": "avc1",
+                 "acodec": "none", "filesize_approx": 1000, "url": "https://cdn/x.m3u8"},
+                {"format_id": "a-pt", "ext": "m4a", "vcodec": "none", "acodec": "mp4a", "language": "pt"},
+                {"format_id": "a-en", "ext": "m4a", "vcodec": "none", "acodec": "mp4a", "language": "en"},
+            ],
+        }
+        fake_ydl(mock_ydl_class, info=info, seen=seen)
+        result = probe("https://site.com/v", "# Netscape HTTP Cookie File\n", {"Referer": "https://site.com/"})
+
+        self.assertEqual(result["title"], "Aula")
+        self.assertEqual((result["duration"], result["is_live"], result["has_drm"]), (90.5, False, False))
+        self.assertEqual(result["formats"][0], {"format_id": "hls-720", "ext": "mp4", "height": 720,
+                                                "resolution": "1280x720", "vcodec": "avc1", "acodec": "none",
+                                                "filesize": 1000})
+        self.assertEqual(result["audio_langs"], ["en", "pt"])
+        self.assertEqual(result["subtitles"], ["en", "pt"])
+        self.assertNotIn("description", result)
+        self.assertIs(seen["opts"]["ignore_no_formats_error"], True)
+        self.assertEqual(seen["opts"]["http_headers"], {"Referer": "https://site.com/"})
+        self.assertEqual(seen["cookies"], "# Netscape HTTP Cookie File\n")
+        self.assertFalse(os.path.exists(seen["opts"]["cookiefile"]))
+
+    @patch("yt_dlp.YoutubeDL")
+    def test_probe_detects_drm_and_playlist(self, mock_ydl_class):
+        # Só formatos com DRM: o yt-dlp os remove e marca _has_drm
+        fake_ydl(mock_ydl_class, info={"title": "Filme", "_has_drm": True, "formats": []})
+        self.assertEqual((probe("https://s.com/f")["has_drm"], probe("https://s.com/f")["formats"]), (True, []))
+        fake_ydl(mock_ydl_class, info={"formats": [{"format_id": "1", "has_drm": True}]})
+        self.assertIs(probe("https://s.com/f")["has_drm"], True)
+        fake_ydl(mock_ydl_class, info={"_type": "playlist", "entries": [None, {"title": "Primeiro"}, {"title": "2"}]})
+        self.assertEqual(probe("https://s.com/lista")["title"], "Primeiro")
+
+    @patch("yt_dlp.YoutubeDL")
+    def test_probe_deletes_cookies_on_error(self, mock_ydl_class):
+        seen = {}
+        fake_ydl(mock_ydl_class, error=Exception("Unsupported URL"), seen=seen)
+        with self.assertRaises(Exception):
+            probe("https://s.com/x", "cookies")
+        self.assertFalse(os.path.exists(seen["opts"]["cookiefile"]))
 
     def test_parse_ffmpeg_progress(self):
         block = "out_time_us=N/A\nspeed=N/A\nprogress=continue\n"

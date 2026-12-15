@@ -1,9 +1,12 @@
 """
-Módulo de validação de URLs para YouTube e Instagram.
-Utiliza análise de URL e expressões regulares para garantir links válidos antes do download.
+Validação de URLs e headers antes do download: YouTube/Instagram reconhecidos por padrão e qualquer outro
+site http(s) desde que o host seja público (proteção contra SSRF).
 """
 
+import ipaddress
 import re
+import socket
+from typing import Dict, Optional
 from urllib.parse import parse_qs, urlparse
 
 # RegEx para identificadores de vídeo do YouTube (11 caracteres alfanuméricos com hífens/underscores)
@@ -95,8 +98,58 @@ def is_instagram_url(url: str) -> bool:
     return False
 
 
+def is_public_host(host: str) -> bool:
+    """True se o host (IP ou nome) só resolve para IPs públicos: barra loopback, privados, link-local etc."""
+    try:
+        infos = socket.getaddrinfo(host, None, proto=socket.IPPROTO_TCP)
+    except (OSError, UnicodeError, ValueError):
+        return False
+    for info in infos:
+        ip = ipaddress.ip_address(info[4][0].split("%")[0])  # IPv6 link-local vem com "%zona"
+        if ip.version == 6 and ip.ipv4_mapped:
+            ip = ip.ipv4_mapped
+        # is_global já exclui privados, loopback, link-local, reservados, 0.0.0.0 e 100.64/10
+        if not ip.is_global or ip.is_multicast:
+            return False
+    return bool(infos)
+
+
 def is_valid_url(url: str) -> bool:
     """
-    Retorna True se a URL for suportada (YouTube ou Instagram).
+    Retorna True se a URL puder ser baixada: YouTube/Instagram conhecidos ou qualquer http(s) de host público.
+    shortcut: só valida a URL inicial; redirects e DNS rebinding para a rede local passam, checar no socket se o
+    backend deixar de ser só loopback de uso pessoal.
     """
-    return is_youtube_url(url) or is_instagram_url(url)
+    if is_youtube_url(url) or is_instagram_url(url):
+        return True
+    if not url or not isinstance(url, str) or any(c.isspace() for c in url.strip()):
+        return False
+    url = url.strip()
+    if not re.match(r"^[a-z][a-z0-9+.-]*://", url, re.IGNORECASE):
+        url = "https://" + url
+    try:
+        parsed = urlparse(url)
+        host = parsed.hostname
+        parsed.port  # porta inválida levanta ValueError
+    except ValueError:
+        return False
+    return parsed.scheme.lower() in ("http", "https") and bool(host) and is_public_host(host)
+
+
+ALLOWED_HEADERS = {"referer": "Referer", "origin": "Origin", "user-agent": "User-Agent"}
+CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f]")
+
+
+def safe_headers(headers: Optional[Dict[str, str]]) -> Optional[Dict[str, str]]:
+    """Normaliza os headers vindos do sniffer: só Referer/Origin/User-Agent, sem CR/LF nem controles."""
+    if not headers:
+        return None
+    clean = {}
+    for name, value in headers.items():
+        canonical = ALLOWED_HEADERS.get(name.strip().lower())
+        if not canonical:
+            raise ValueError(f"Header não permitido: {name}")
+        if not isinstance(value, str) or len(value) > 2048 or CONTROL_CHARS.search(value):
+            raise ValueError(f"Valor inválido no header {canonical}.")
+        clean[canonical] = value
+    return clean

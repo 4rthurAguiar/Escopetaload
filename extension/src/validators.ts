@@ -103,3 +103,12 @@ export function isValidUrl(url: unknown): boolean {
   const parsed = parse(url);
   return !!parsed && !isLocalHost(parsed.hostname.toLowerCase());
 }
+
+/** Domínio de uma URL; texto que não é URL (link colado sem "https://") volta como veio. */
+export function hostname(url: string): string {
+  try {
+    return new URL(url).hostname;
+  } catch {
+    return url;
+  }
+}

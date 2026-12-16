@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="pt-BR">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Histórico local · EscopetaLoad</title>
+    <!-- Mesmo tema do popup; history.css só ajusta o layout de página inteira -->
+    <link rel="stylesheet" href="../popup/popup.css" />
+    <link rel="stylesheet" href="./history.css" />
+  </head>
+  <body>
+    <header>
+      <img src="/icons/icon-48.png" alt="" width="32" height="32" />
+      <div class="title">
+        <h1>Histórico local</h1>
+        <p class="hint">🔒 100% salvo apenas neste computador: nada é enviado para fora do navegador.</p>
+      </div>
+    </header>
+
+    <section class="controls" aria-label="Preferências do histórico">
+      <label class="check"><input id="enabled" type="checkbox" /> Ativar histórico</label>
+      <label for="days">Retenção</label>
+      <select id="days">
+        <option value="7">7 dias</option>
+        <option value="30">30 dias</option>
+        <option value="90">90 dias</option>
+        <option value="0">Nunca</option>
+      </select>
+      <button id="clear" type="button" class="chip">Limpar histórico</button>
+    </section>
+
+    <input id="search" type="search" placeholder="Buscar por título ou domínio" aria-label="Buscar no histórico" autocomplete="off" />
+
+    <div id="empty" class="empty" aria-live="polite">
+      <p id="empty-text"></p>
+      <button id="enable-here" type="button" class="secondary" hidden>Ativar histórico</button>
+    </div>
+    <ul id="list" aria-label="Downloads concluídos"></ul>
+
+    <script type="module" src="./history.ts"></script>
+  </body>
+</html>

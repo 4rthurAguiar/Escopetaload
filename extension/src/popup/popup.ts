@@ -1,13 +1,16 @@
 import { getCookiesNetscape } from '../cookies';
+import { $, el } from '../dom';
+import { loadHistory, updateHistoryPrefs } from '../history';
 import { getJobs, getMedia, sameMedia } from '../sniffer';
 import { formatTime, parseTime, validateRange } from '../time';
-import { isInstagramUrl, isValidUrl, isYoutubeUrl, parseLangs } from '../validators';
+import { hostname, isInstagramUrl, isValidUrl, isYoutubeUrl, parseLangs } from '../validators';
 import {
   DEFAULT_BACKEND_URL,
   PRESETS,
   TERMINAL,
   getBackendUrl,
   type BgMessage,
+  type HistoryDays,
   type JobState,
   type MediaItem,
   type ProbeFormat,
@@ -16,27 +19,10 @@ import {
   type StartMessage,
 } from '../types';
 
-const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
-
-/** document.createElement com propriedades e filhos; textContent nunca interpreta HTML vindo da rede. */
-function el<K extends keyof HTMLElementTagNameMap>(
-  tag: K, props: Partial<HTMLElementTagNameMap[K]> = {}, ...children: (Node | string)[]
-): HTMLElementTagNameMap[K] {
-  const node = Object.assign(document.createElement(tag), props);
-  node.append(...children);
-  return node;
-}
-
 const YOUTUBE_THROTTLE = 2_000_000; // bytes/s
 const EXT_TAG: Record<string, string> = { m3u8: 'HLS', mpd: 'DASH', spalla: 'Spalla', m4a: 'Áudio', mpeg: 'Áudio' };
 const mb = (bytes: number) => `${(bytes / 1048576).toFixed(1)} MB`;
-const hostname = (url: string) => {
-  try {
-    return new URL(url).hostname;
-  } catch {
-    return url; // link colado sem "https://"
-  }
-};
+const tabUrl = (tab?: chrome.tabs.Tab) => (tab?.url && isValidUrl(tab.url) ? tab.url : ''); // chrome://, about: etc. ficam de fora
 const httpsOnly = (url?: string) => (url?.startsWith('https://') ? url : undefined);
 
 const urlInput = $<HTMLInputElement>('url');
@@ -77,8 +63,16 @@ const audioOnlyRow = $('audio-only-row');
 const audioOnlySite = $<HTMLInputElement>('audio-only-site');
 const prefParallel = $<HTMLSelectElement>('pref-parallel');
 const oldBackend = $('old-backend');
+const prefHistory = $<HTMLInputElement>('pref-history');
+const prefHistoryDays = $<HTMLSelectElement>('pref-history-days');
+const dockToggle = $<HTMLButtonElement>('dock-toggle');
+
+// Mesmo bundle no popup e na barra lateral (side_panel abre popup.html?dock=sidebar)
+const isSidebar = new URLSearchParams(location.search).get('dock') === 'sidebar';
+document.body.dataset.dock = isSidebar ? 'sidebar' : 'popup';
 
 let tabId: number | undefined;
+let windowId: number | undefined;
 let pageUrl = '';
 let probe: ProbeResult | null | undefined; // undefined = analisando; null = sem resultado
 let selectedHeaders: Record<string, string> | undefined;
@@ -447,6 +441,9 @@ async function init(): Promise<void> {
     'quality', 'useCookies', 'container', 'audioLangs', 'preferOriginalAudio', 'subtitles', 'subtitleLangs',
     'throttleYoutube', 'audioOnlySites', 'maxParallel',
   ]);
+  const { historyEnabled, historyDays } = await loadHistory();
+  prefHistory.checked = historyEnabled;
+  prefHistoryDays.value = String(historyDays);
   savedQuality = PRESETS.includes(prefs.quality as string) ? (prefs.quality as Quality) : 'best';
   quality.value = savedQuality;
   useCookies.checked = !!prefs.useCookies && (await chrome.permissions.contains({ permissions: ['cookies'] }));
@@ -461,20 +458,60 @@ async function init(): Promise<void> {
 
   renderJobs(await getJobs());
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  windowId = tab?.windowId;
+  loadTab(tab);
+}
+
+/** Contexto da aba ativa: link, "só áudio neste site", cards do sniffer e análise. A lista de downloads não muda. */
+function loadTab(tab?: chrome.tabs.Tab): void {
   tabId = tab?.id;
-  pageUrl = tab?.url && isValidUrl(tab.url) ? tab.url : '';
-  if (pageUrl) urlInput.value = pageUrl;
+  pageUrl = tabUrl(tab);
+  // Escolha e link colado eram da aba anterior (barra lateral)
+  urlInput.value = pageUrl;
+  selected = selectedHeaders = undefined;
+  selectedDirectMedia = streamDrm = false;
+  if (manualUrl) clearManual();
   audioOnlyRow.hidden = !pageUrl;
   audioOnlySite.checked = !!pageUrl && audioOnlySites.includes(hostname(pageUrl));
-  if (audioOnlySite.checked) quality.value = 'audio';
+  quality.value = audioOnlySite.checked ? 'audio' : savedQuality;
   renderFlags();
   updatePlatform();
   if (pageUrl) void runProbe();
   else {
+    probeSeq++; // análise da aba anterior ainda em voo não desenha mais
     probe = null;
+    renderFormats();
     void renderMedia();
   }
 }
+
+// A barra lateral fica aberta enquanto o usuário navega: segue a aba ativa da própria janela
+if (isSidebar) {
+  chrome.tabs.onActivated.addListener((info) => {
+    if (info.windowId === windowId) chrome.tabs.get(info.tabId).then(loadTab, () => {}); // aba já fechada
+  });
+  chrome.tabs.onUpdated.addListener((id, change, tab) => {
+    // "complete" sem troca de URL (ex.: depois do change.url) não reanalisa; Recarregar detecção cobre o resto
+    if (id === tabId && (change.url || change.status === 'complete') && tabUrl(tab) !== pageUrl) loadTab(tab);
+  });
+}
+
+$('open-history').addEventListener('click', () => void chrome.tabs.create({ url: chrome.runtime.getURL('history/history.html') }));
+
+dockToggle.hidden = !chrome.sidePanel;
+dockToggle.title = dockToggle.ariaLabel = isSidebar ? 'Voltar para popup' : 'Abrir na barra lateral';
+if (isSidebar) dockToggle.textContent = '⧉';
+dockToggle.addEventListener('click', async () => {
+  try {
+    // sidePanel.open só vale dentro do gesto do usuário: é chamado antes de qualquer await
+    if (!isSidebar) await chrome.sidePanel.open({ windowId: windowId! });
+    await chrome.storage.local.set({ dockMode: isSidebar ? 'popup' : 'sidebar' });
+    await chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: !isSidebar });
+    window.close();
+  } catch {
+    status.textContent = 'Não foi possível abrir a barra lateral neste navegador.';
+  }
+});
 
 chrome.storage.session.onChanged.addListener((changes) => {
   if (changes.jobs) renderJobs((changes.jobs.newValue ?? {}) as Record<string, JobState>);
@@ -573,6 +610,8 @@ audioOnlySite.addEventListener('change', () => {
 });
 
 prefContainer.addEventListener('change', () => void chrome.storage.local.set({ container: prefContainer.value }));
+prefHistory.addEventListener('change', () => void updateHistoryPrefs({ historyEnabled: prefHistory.checked }));
+prefHistoryDays.addEventListener('change', () => void updateHistoryPrefs({ historyDays: Number(prefHistoryDays.value) as HistoryDays }));
 prefParallel.addEventListener('change', async () => {
   await chrome.storage.local.set({ maxParallel: Number(prefParallel.value) });
   await syncParallel();
@@ -626,6 +665,8 @@ function startDownload(override?: Quality): void {
   const preview = selected && sameMedia(url, selected.url) ? selected : undefined;
   const title = preview?.title ?? hostname(url);
   const thumbnail = preview?.thumbnail;
+  // Mídia desta aba (inclusive o .m3u8 do CDN): o histórico reabre a página; link de fora já é a própria origem
+  const fromTab = sameMedia(url, pageUrl) || tabMedia.some((m) => sameMedia(m.url, url));
   // format_id veio da análise de uma URL: outra mídia usa a qualidade padrão
   const chosen = PRESETS.includes(quality.value) || sameMedia(url, formatsUrl) ? quality.value : savedQuality;
   const msg: StartMessage = {
@@ -633,6 +674,7 @@ function startDownload(override?: Quality): void {
     url,
     title,
     thumbnail,
+    sourceUrl: fromTab && pageUrl ? pageUrl : undefined,
     quality: override ?? chosen,
     useCookies: useCookies.checked,
     startTime: range?.startTime,

@@ -4,11 +4,18 @@
  */
 
 import { getCookiesNetscape } from './cookies';
+import { recordHistory } from './history';
 import { getJobs, registerSniffer, serial, updateBadge } from './sniffer';
 import { readSse } from './sse';
 import { TERMINAL, getBackendUrl, type BgMessage, type JobEvent, type JobState, type StartMessage } from './types';
+import { hostname } from './validators';
 
 registerSniffer();
+
+// Barra lateral escolhida no popup: o clique no ícone abre o painel em vez do popup (vale a cada início do worker)
+void chrome.storage.local.get('dockMode')
+  .then(({ dockMode }) => chrome.sidePanel?.setPanelBehavior({ openPanelOnActionClick: dockMode === 'sidebar' }))
+  .catch(() => {}); // navegador sem sidePanel completo: segue só com o popup
 
 // Um por download em andamento: Cancelar interrompe o fetch do SSE daquele job e de nenhum outro
 const controllers = new Map<string, AbortController>();
@@ -235,6 +242,12 @@ async function run(id: string, request: StartMessage): Promise<void> {
       const downloadId = await chrome.downloads.download({ url: `${base}/api/downloads/${jobId}/file` });
       await setState({ downloadId });
       notify('Download concluído', last.title ?? last.filename ?? '');
+      const sourceUrl = request.sourceUrl ?? headers?.Referer;
+      // Falha do histórico (ex.: storage cheio) não pode virar erro de um download que já terminou
+      await recordHistory({
+        id, url, sourceUrl, host: hostname(sourceUrl ?? url), thumbnail, filename: last.filename, quality, downloadId,
+        title: last.title ?? title ?? last.filename ?? url, completedAt: Date.now(), request,
+      }).catch(() => {});
     } else if (last?.status === 'error') {
       notify('Erro no download', last.error ?? last.message);
     } else if (last?.status !== 'cancelled') {

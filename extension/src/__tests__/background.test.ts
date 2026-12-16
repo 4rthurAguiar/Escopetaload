@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { BgMessage, JobState, StartMessage } from '../types';
+import type { BgMessage, HistoryEntry, JobState, StartMessage } from '../types';
 
 // Service worker com chrome.* e fetch simulados: o recorte nunca pode virar download completo em silêncio
 let listener: (msg: BgMessage) => void;
@@ -15,6 +15,9 @@ let session: Record<string, unknown> = {};
 let badge = '';
 let badgeColor = '';
 let activeTab = 1;
+let local: Record<string, unknown> = { dockMode: 'sidebar' }; // chrome.storage.local
+let panelBehavior: unknown; // fora de vi.fn: o import roda antes dos testes, que limpam os mocks
+const setPanelBehavior = async (behavior: unknown) => void (panelBehavior = behavior);
 const fetchMock = vi.fn();
 const notifyMock = vi.fn();
 const downloadMock = vi.fn(async (_options: chrome.downloads.DownloadOptions) => 42);
@@ -23,7 +26,10 @@ vi.stubGlobal('fetch', fetchMock);
 vi.stubGlobal('chrome', {
   runtime: { onMessage: { addListener: (fn: typeof listener) => (listener = fn) } },
   storage: {
-    local: { get: async () => ({}) },
+    local: {
+      get: async (keys: string | string[]) => structuredClone(Object.fromEntries([keys].flat().filter((k) => k in local).map((k) => [k, local[k]]))),
+      set: async (items: Record<string, unknown>) => void Object.assign(local, structuredClone(items)),
+    },
     session: {
       // cópia, como o chrome.storage real: mexer no objeto lido não altera o guardado
       get: async (key: string) => (key in session ? { [key]: structuredClone(session[key]) } : {}),
@@ -40,6 +46,7 @@ vi.stubGlobal('chrome', {
     setBadgeBackgroundColor: async ({ color }: { color: string }) => void (badgeColor = color),
   },
   notifications: { create: notifyMock },
+  sidePanel: { setPanelBehavior },
   downloads: { download: downloadMock },
   webRequest: {
     onHeadersReceived: { addListener: (fn: typeof onHeaders) => (onHeaders = fn) },
@@ -57,6 +64,10 @@ vi.stubGlobal('chrome', {
 });
 await import('../background');
 const { pendingHeaders } = await import('../sniffer');
+
+it('aplica a preferência de barra lateral salva ao iniciar o service worker', async () => {
+  await vi.waitFor(() => expect(panelBehavior).toEqual({ openPanelOnActionClick: true }));
+});
 
 const clipMsg: StartMessage = { type: 'start', url: 'https://youtu.be/jNQXAC9IVRw', quality: 'best', useCookies: false, startTime: 5, endTime: 12 };
 
@@ -139,6 +150,42 @@ describe('background: proteção do recorte', () => {
     // prévia não vai ao backend
     expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({ url: clipMsg.url, quality: 'best' });
     set.mockRestore();
+  });
+
+  it('histórico: download concluído só é gravado com o histórico ativado (opt-in)', async () => {
+    const sse = `data: ${JSON.stringify({ jobs: { j1: { status: 'completed', percent: 100, message: 'Concluído', title: 'Aula 1', filename: 'aula1.mp4' } } })}\n\n`;
+    const complete = (msg: StartMessage) => {
+      state = undefined;
+      fetchMock
+        .mockResolvedValueOnce(new Response('{"job_id":"j1"}', { status: 202 }))
+        .mockResolvedValueOnce(new Response(sse, { headers: { 'Content-Type': 'text/event-stream' } }));
+      listener(msg);
+      return settle();
+    };
+    const stream: StartMessage = {
+      type: 'start', url: 'https://cdn.escola.com/hls/master.m3u8', quality: '720p', useCookies: true, directMedia: true,
+      headers: { Referer: 'https://player.escola.com/' }, sourceUrl: 'https://escola.com/aula/1', title: 'cdn.escola.com',
+      thumbnail: 'https://escola.com/t.jpg',
+    };
+    local = {};
+    expect((await complete(stream))?.status).toBe('completed');
+    expect(local.history).toBeUndefined(); // padrão: desativado
+
+    local = { historyEnabled: true };
+    await complete(stream);
+    await vi.waitFor(() => expect(local.history).toHaveLength(1));
+    const [saved] = local.history as HistoryEntry[];
+    expect(saved).toMatchObject({
+      title: 'Aula 1', url: stream.url, sourceUrl: 'https://escola.com/aula/1', host: 'escola.com', thumbnail: stream.thumbnail,
+      filename: 'aula1.mp4', quality: '720p', downloadId: 42, request: stream,
+    });
+    expect(JSON.stringify(saved)).not.toMatch(/cookies_netscape/); // pedido salvo nunca leva cookies
+
+    // Sem sourceUrl (pedido antigo): a origem é o Referer capturado
+    const { sourceUrl: _, ...noSource } = stream;
+    await complete(noSource);
+    await vi.waitFor(() => expect(local.history).toHaveLength(2));
+    expect((local.history as HistoryEntry[])[0]).toMatchObject({ sourceUrl: 'https://player.escola.com/', host: 'player.escola.com' });
   });
 
   it('download completo não consulta o health', async () => {

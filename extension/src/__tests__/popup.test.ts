@@ -77,7 +77,9 @@ function resetDom() {
   for (const id of ['clip', 'jobs', 'clear-completed', 'active-flags', 'audio-only-row', 'old-backend']) (elements[id] = new FakeElement()).hidden = true;
 }
 resetDom();
+const body = new FakeElement('body');
 vi.stubGlobal('document', {
+  body,
   getElementById: (id: string) => (elements[id] ??= new FakeElement()),
   querySelector: () => null,
   querySelectorAll: () => [],
@@ -99,7 +101,17 @@ const downloadsShow = vi.fn();
 const lastMessage = () => sendMessage.mock.lastCall![0] as StartMessage;
 let onSessionChanged: (changes: Record<string, { newValue?: unknown }>) => void;
 let store: Record<string, unknown> = {}; // chrome.storage.local
-let tab = { id: 7, url: tabUrl };
+let tab: { id: number; url: string; windowId?: number } = { id: 7, url: tabUrl, windowId: 3 };
+const tabsById: Record<number, typeof tab> = {};
+let onActivated: (info: { tabId: number; windowId: number }) => void;
+let onUpdated: (id: number, change: { url?: string; status?: string }, tab: object) => void;
+const tabsCreate = vi.fn();
+const panelOpen = vi.fn(async (_options: { windowId: number }) => {});
+const setPanelBehavior = vi.fn(async (_behavior: { openPanelOnActionClick: boolean }) => {});
+const windowClose = vi.fn();
+const loc = { search: '' };
+vi.stubGlobal('location', loc);
+vi.stubGlobal('window', { close: windowClose });
 let tabMedia = [sniffed];
 vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new TypeError('Failed to fetch'))); // backend offline
 vi.stubGlobal('chrome', {
@@ -113,9 +125,17 @@ vi.stubGlobal('chrome', {
       onChanged: { addListener: (fn: typeof onSessionChanged) => (onSessionChanged = fn) },
     },
   },
-  tabs: { query: async () => [tab], reload: async () => {} },
+  tabs: {
+    query: async () => [tab],
+    reload: async () => {},
+    get: async (id: number) => tabsById[id],
+    create: tabsCreate,
+    onActivated: { addListener: (fn: typeof onActivated) => (onActivated = fn) },
+    onUpdated: { addListener: (fn: typeof onUpdated) => (onUpdated = fn) },
+  },
   permissions: { request: async () => true, contains: async () => true },
-  runtime: { sendMessage },
+  runtime: { sendMessage, getURL: (path: string) => `chrome-extension://abc/${path}` },
+  sidePanel: { open: panelOpen, setPanelBehavior },
   downloads: { open: downloadsOpen, show: downloadsShow },
 });
 
@@ -280,6 +300,45 @@ it('preferências salvas vão para o download; throttle só no YouTube', () => {
   // qualidade escolhida vira o padrão salvo
   change('quality', '480p');
   expect(store.quality).toBe('480p');
+});
+
+it('cabeçalho: Histórico abre a página; ⚙ salva o histórico local (opt-in, 30 dias por padrão)', async () => {
+  expect(body.dataset.dock).toBe('popup');
+  elements['open-history'].dispatch('click');
+  expect(tabsCreate).toHaveBeenCalledWith({ url: 'chrome-extension://abc/history/history.html' });
+  expect([elements['pref-history'].checked, elements['pref-history-days'].value]).toEqual([false, '30']);
+  elements['pref-history'].checked = true;
+  elements['pref-history'].dispatch('change');
+  elements['pref-history-days'].value = '90';
+  elements['pref-history-days'].dispatch('change');
+  await vi.waitFor(() => expect([store.historyEnabled, store.historyDays]).toEqual([true, 90]));
+});
+
+it('download leva a página da aba como origem (sourceUrl) só quando a mídia é desta aba', () => {
+  elements.url.value = sniffed.url; // stream do CDN capturado nesta aba
+  clickDownload();
+  expect(lastMessage().sourceUrl).toBe(tabUrl);
+  elements.url.value = 'https://outro.com/video'; // link colado de fora: ele mesmo é a origem
+  clickDownload();
+  expect(lastMessage().sourceUrl).toBeUndefined();
+});
+
+it('popup → barra lateral: sidePanel.open no mesmo gesto, salva a preferência e fecha o popup', async () => {
+  const toggle = elements['dock-toggle'];
+  expect([toggle.hidden, toggle.title, toggle.ariaLabel]).toEqual([false, 'Abrir na barra lateral', 'Abrir na barra lateral']);
+  toggle.dispatch('click');
+  expect(panelOpen).toHaveBeenCalledWith({ windowId: 3 }); // síncrono: nenhum await antes (gesto do usuário)
+  await vi.waitFor(() => expect(windowClose).toHaveBeenCalled());
+  expect(store.dockMode).toBe('sidebar');
+  expect(setPanelBehavior).toHaveBeenCalledWith({ openPanelOnActionClick: true });
+});
+
+it('sem permissão de abrir o painel: avisa e não fecha o popup', async () => {
+  windowClose.mockClear();
+  panelOpen.mockRejectedValueOnce(new Error('user gesture'));
+  elements['dock-toggle'].dispatch('click');
+  await vi.waitFor(() => expect(elements.status.textContent).toContain('barra lateral'));
+  expect(windowClose).not.toHaveBeenCalled();
 });
 
 describe('backend online, página do YouTube', () => {
@@ -588,5 +647,64 @@ describe('lista de downloads (fila)', () => {
     elements.settings.dispatch('submit');
     await vi.waitFor(() => expect(elements.offline.hidden).toBe(false));
     expect(elements['old-backend'].hidden).toBe(true);
+  });
+});
+
+describe('barra lateral (popup.html?dock=sidebar)', () => {
+  const probedUrls = () => vi.mocked(fetch).mock.calls
+    .filter(([url]) => String(url).endsWith('/api/probe'))
+    .map(([, init]) => JSON.parse(String(init!.body)).url);
+
+  beforeAll(async () => {
+    resetDom();
+    loc.search = '?dock=sidebar';
+    store = {};
+    tab = { id: 20, url: 'https://site.com/aula-1', windowId: 5 };
+    tabMedia = [];
+    vi.mocked(fetch).mockReset();
+    vi.mocked(fetch).mockImplementation(async (url, init) => new Response(JSON.stringify(String(url).endsWith('/api/probe')
+      ? { title: `Página ${JSON.parse(String(init!.body)).url}`, is_live: false, has_drm: false, formats: [{ format_id: '18', ext: 'mp4', height: 360, vcodec: 'avc1' }] }
+      : { status: 'ok', clip: true, max_parallel_downloads: 2 })));
+    vi.resetModules();
+    await import('../popup/popup');
+    await vi.waitFor(() => expect(text(cards()[0] ?? new FakeElement())).toContain('Página https://site.com/aula-1'));
+  });
+
+  it('largura fluida e botão para voltar ao popup', async () => {
+    expect(body.dataset.dock).toBe('sidebar');
+    const toggle = elements['dock-toggle'];
+    expect([toggle.title, toggle.ariaLabel]).toEqual(['Voltar para popup', 'Voltar para popup']);
+    toggle.dispatch('click');
+    await vi.waitFor(() => expect(windowClose).toHaveBeenCalled());
+    expect(panelOpen).not.toHaveBeenCalled();
+    expect(store.dockMode).toBe('popup');
+    expect(setPanelBehavior).toHaveBeenCalledWith({ openPanelOnActionClick: false });
+  });
+
+  it('troca de aba recarrega o contexto (link, cards, análise) sem mexer na lista de downloads', async () => {
+    onSessionChanged({ jobs: { newValue: { a: { id: 'a', createdAt: 1, status: 'downloading', percent: 40, message: 'Baixando', title: 'Em andamento' } } } });
+    const jobNode = elements['job-list'].children[0];
+    tabsById[21] = { id: 21, url: 'https://outro.com/video', windowId: 5 };
+    tabsById[22] = { id: 22, url: 'https://janela-errada.com/', windowId: 9 };
+    onActivated({ tabId: 22, windowId: 9 }); // outra janela tem a própria barra lateral
+    onActivated({ tabId: 21, windowId: 5 });
+    await vi.waitFor(() => expect(text(cards()[0])).toContain('Página https://outro.com/video'));
+    expect(elements.url.value).toBe('https://outro.com/video');
+    expect(probedUrls()).not.toContain('https://janela-errada.com/');
+    expect([elements.jobs.hidden, elements['job-list'].children[0]]).toEqual([false, jobNode]); // mesmo nó, sem recriar
+
+    // Navegou na mesma aba: nova URL reanalisa; "complete" da mesma URL e outras abas não
+    vi.mocked(fetch).mockClear();
+    onUpdated(21, { url: 'https://outro.com/video-2' }, { id: 21, url: 'https://outro.com/video-2', active: true });
+    onUpdated(21, { status: 'complete' }, { id: 21, url: 'https://outro.com/video-2', active: true });
+    onUpdated(99, { url: 'https://x.com/' }, { id: 99, url: 'https://x.com/' });
+    await vi.waitFor(() => expect(text(cards()[0])).toContain('Página https://outro.com/video-2'));
+    expect(probedUrls()).toEqual(['https://outro.com/video-2']);
+
+    // Aba sem página analisável (chrome://): campo vazio, sem cards da aba anterior
+    tabsById[23] = { id: 23, url: 'chrome://newtab/', windowId: 5 };
+    onActivated({ tabId: 23, windowId: 5 });
+    await vi.waitFor(() => expect(elements['probe-status'].textContent).toBe('Nenhuma mídia detectada nesta aba.'));
+    expect([elements.url.value, cards().length]).toEqual(['', 0]);
   });
 });

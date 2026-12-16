@@ -22,6 +22,9 @@ body {
   font: 13px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif;
 }
 
+/* Barra lateral: mesmo bundle do popup, mas acompanha a largura do painel */
+body[data-dock="sidebar"] { width: 100%; min-width: 280px; }
+
 header { display: flex; align-items: center; gap: 10px; margin-bottom: 14px; }
 h1 { flex: 1; margin: 0; font-size: 17px; }
 

@@ -54,6 +54,27 @@ export interface StartMessage {
   /** Prévia do vídeo (título/thumbnail do card escolhido) para o rodapé do popup; não vai ao backend. */
   title?: string;
   thumbnail?: string;
+  /** Página da aba de origem (a aula, não o .m3u8 do CDN): "Abrir guia de origem" no histórico; não vai ao backend. */
+  sourceUrl?: string;
+}
+
+/** Retenção do histórico em dias; 0 = nunca expira. */
+export type HistoryDays = 7 | 30 | 90 | 0;
+
+/** Download concluído no histórico local (chrome.storage.local, chave "history", mais recente primeiro). */
+export interface HistoryEntry {
+  id: string;
+  title: string;
+  url: string;
+  sourceUrl?: string;
+  host: string;
+  thumbnail?: string;
+  filename?: string;
+  quality: Quality;
+  downloadId?: number;
+  completedAt: number;
+  /** Pedido original para "Baixar novamente" (StartMessage nunca leva cookies: são relidos no service worker). */
+  request?: StartMessage;
 }
 
 /** Mensagens do popup para o service worker. */

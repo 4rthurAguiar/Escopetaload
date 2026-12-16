@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { BgMessage, JobState, StartMessage } from '../types';
 
 // Service worker com chrome.* e fetch simulados: o recorte nunca pode virar download completo em silêncio
@@ -17,6 +17,7 @@ let badgeColor = '';
 let activeTab = 1;
 const fetchMock = vi.fn();
 const notifyMock = vi.fn();
+const downloadMock = vi.fn(async (_options: chrome.downloads.DownloadOptions) => 42);
 
 vi.stubGlobal('fetch', fetchMock);
 vi.stubGlobal('chrome', {
@@ -39,7 +40,7 @@ vi.stubGlobal('chrome', {
     setBadgeBackgroundColor: async ({ color }: { color: string }) => void (badgeColor = color),
   },
   notifications: { create: notifyMock },
-  downloads: { download: async () => 42 },
+  downloads: { download: downloadMock },
   webRequest: {
     onHeadersReceived: { addListener: (fn: typeof onHeaders) => (onHeaders = fn) },
     onBeforeSendHeaders: {
@@ -117,7 +118,7 @@ describe('background: proteção do recorte', () => {
     const sse = [
       { status: 'downloading', percent: 45, message: 'Baixando [MP4]: 45.0%' },
       { status: 'completed', percent: 100, message: 'Concluído', title: 'Título real', filename: 'x.mp4' },
-    ].map((e) => `data: ${JSON.stringify(e)}\n\n`).join('');
+    ].map((e) => `data: ${JSON.stringify({ jobs: { j1: e } })}\n\n`).join('');
     fetchMock
       .mockResolvedValueOnce(new Response('{"job_id":"j1"}', { status: 202 }))
       .mockResolvedValueOnce(new Response(sse, { headers: { 'Content-Type': 'text/event-stream' } }));
@@ -263,87 +264,167 @@ describe('background: sniffer de mídias', () => {
   });
 });
 
-/** SSE controlado pelo teste: cada push vira um evento, na hora. */
-function sseStream() {
+/** SSE controlado pelo teste: cada push vira um evento, na hora; abortar o fetch derruba a leitura, como no Chrome. */
+function sseStream(signal?: AbortSignal) {
   let ctrl!: ReadableStreamDefaultController<Uint8Array>;
   const body = new ReadableStream<Uint8Array>({ start: (c) => void (ctrl = c) });
+  const fail = (err: unknown) => {
+    try {
+      ctrl.error(err);
+    } catch {
+      // já fechado
+    }
+  };
+  signal?.addEventListener('abort', () => fail(new DOMException('Aborted', 'AbortError')));
   return {
+    signal,
     response: new Response(body, { headers: { 'Content-Type': 'text/event-stream' } }),
     push: (e: object) => ctrl.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(e)}\n\n`)),
     close: () => ctrl.close(),
+    fail,
   };
 }
 
-describe('background: fila de downloads paralelos', () => {
+describe('background: fila de downloads paralelos (1 SSE compartilhado)', () => {
   const jobs = () => (session.jobs ?? {}) as Record<string, JobState>;
   const byJobId = (jobId: string) => Object.values(jobs()).find((j) => j.jobId === jobId)!;
   const start = (n: number, extra: Partial<StartMessage> = {}) =>
     listener({ type: 'start', url: `https://youtu.be/v${n}`, quality: 'best', useCookies: false, title: `Vídeo ${n}`, ...extra });
-  let streams: Record<string, ReturnType<typeof sseStream>>;
+  const ev = (status: JobState['status'], percent = 0, extra: object = {}) => ({ status, percent, message: '', ...extra });
+  let conns: ReturnType<typeof sseStream>[];
+  const live = () => conns.at(-1)!;
+  const push = (snapshot: Record<string, object>) => live().push({ jobs: snapshot });
+  const sseCalls = () => fetchMock.mock.calls.filter(([url]) => String(url).endsWith('/api/downloads/events'));
 
   beforeEach(() => {
     session = {};
     badge = '';
     state = undefined;
-    streams = {};
+    conns = [];
     notifyMock.mockReset();
+    downloadMock.mockClear();
     fetchMock.mockReset();
     let created = 0;
     fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
       if (init?.method === 'POST') return new Response(JSON.stringify({ job_id: `j${++created}` }), { status: 202 });
       if (init?.method === 'DELETE') return new Response(null, { status: 204 });
-      const jobId = url.match(/downloads\/(j\d+)\/events/)![1];
-      init?.signal?.addEventListener('abort', () => streams[jobId].response.body?.cancel().catch(() => {}));
-      return (streams[jobId] = sseStream()).response;
+      if (url.endsWith('/api/downloads/events')) {
+        conns.push(sseStream(init?.signal ?? undefined));
+        return live().response;
+      }
+      throw new Error(`fetch inesperado: ${url}`);
     });
+  });
+
+  // Isolamento: download que um teste deixou ativo manteria o SSE compartilhado aberto para o próximo
+  afterEach(async () => {
+    const active = () => Object.values(jobs()).filter((j) => ['queued', 'downloading', 'processing'].includes(j.status));
+    active().forEach((j) => listener({ type: 'cancel', id: j.id }));
+    await vi.waitFor(() => expect(active()).toEqual([]));
   });
 
   it('dois downloads em paralelo não sobrescrevem um ao outro; badge mostra % com 1 e N↓ com 2+', async () => {
     start(1);
-    await vi.waitFor(() => expect(streams.j1).toBeDefined());
-    streams.j1.push({ status: 'downloading', percent: 45, message: 'Baixando: 45%' });
+    await vi.waitFor(() => expect(byJobId('j1')).toBeDefined());
+    await vi.waitFor(() => expect(conns).toHaveLength(1));
+    push({ j1: ev('downloading', 45) });
     await vi.waitFor(() => expect(badge).toBe('45%'));
     expect(badgeColor).toBe('#f97316');
 
     start(2);
-    await vi.waitFor(() => expect(streams.j2).toBeDefined());
-    // eventos intercalados dos dois SSEs, em rajada
-    for (let p = 1; p <= 5; p++) {
-      streams.j1.push({ status: 'downloading', percent: 50 + p, message: '' });
-      streams.j2.push({ status: 'downloading', percent: p, message: '' });
-    }
+    await vi.waitFor(() => expect(byJobId('j2')).toBeDefined());
+    // snapshots em rajada com os dois jobs
+    for (let p = 1; p <= 5; p++) push({ j1: ev('downloading', 50 + p), j2: ev('downloading', p) });
     await vi.waitFor(() => expect([byJobId('j1')?.percent, byJobId('j2')?.percent]).toEqual([55, 5]));
     expect(badge).toBe('2↓');
 
-    streams.j2.push({ status: 'completed', percent: 100, message: 'ok', title: 'Dois' });
-    streams.j2.close();
+    push({ j1: ev('downloading', 55), j2: ev('completed', 100, { title: 'Dois' }) });
     await vi.waitFor(() => expect(byJobId('j2').downloadId).toBe(42));
     expect(badge).toBe('55%');
-    streams.j1.push({ status: 'error', percent: 0, message: 'Erro', error: 'falhou' });
-    streams.j1.close();
+    push({ j1: ev('error', 0, { error: 'falhou' }), j2: ev('completed', 100, { title: 'Dois' }) });
     await vi.waitFor(() => expect(byJobId('j1').status).toBe('error'));
     expect(Object.keys(jobs())).toHaveLength(2);
-    // sem downloads ativos: volta para a contagem azul de mídias da aba
+    // sem downloads ativos: volta para a contagem azul de mídias da aba e fecha o SSE compartilhado
     await vi.waitFor(() => expect([badge, badgeColor]).toEqual(['', '#0ea5e9']));
+    expect(live().signal?.aborted).toBe(true);
+    expect(sseCalls()).toHaveLength(1);
     expect(notifyMock.mock.calls.map(([n]) => n.title).sort()).toEqual(['Download concluído', 'Erro no download']);
   });
 
-  it('cancel aborta só aquele SSE, manda DELETE e grava "cancelled" sem notificar erro', async () => {
+  it('6 downloads simultâneos usam 1 conexão SSE; cada concluído baixa uma vez; cancelar um não para os outros', async () => {
+    for (let n = 1; n <= 6; n++) start(n);
+    await vi.waitFor(() => expect(Object.values(jobs()).filter((j) => j.jobId)).toHaveLength(6));
+    expect(sseCalls()).toHaveLength(1); // o Chrome tem só 6 sockets por origem: sobram 5 para POST/DELETE/probe
+    const all = (status: JobState['status'], percent = 0) =>
+      Object.fromEntries(['j1', 'j2', 'j3', 'j4', 'j5', 'j6'].map((j) => [j, ev(status, percent)]));
+    push(all('downloading', 10));
+    await vi.waitFor(() => expect(Object.values(jobs()).every((j) => j.percent === 10)).toBe(true));
+    expect(badge).toBe('6↓');
+
+    listener({ type: 'cancel', id: byJobId('j3').id });
+    await vi.waitFor(() => expect(fetchMock.mock.calls.some(([, init]) => init?.method === 'DELETE')).toBe(true));
+    expect(fetchMock.mock.calls.filter(([, init]) => init?.method === 'DELETE').map(([url]) => url))
+      .toEqual(['http://127.0.0.1:8765/api/downloads/j3']);
+    expect(live().signal?.aborted).toBe(false); // os outros 5 seguem no mesmo stream
+
+    // o backend ainda manda o j3 cancelado; j1/j2 concluem e o snapshot repetido não baixa de novo
+    const done = { ...all('downloading', 50), j1: ev('completed', 100), j2: ev('completed', 100), j3: ev('cancelled') };
+    push(done);
+    push(done);
+    await vi.waitFor(() => expect(downloadMock).toHaveBeenCalledTimes(2));
+    expect(downloadMock.mock.calls.map(([o]) => o.url).sort()).toEqual([
+      'http://127.0.0.1:8765/api/downloads/j1/file', 'http://127.0.0.1:8765/api/downloads/j2/file',
+    ]);
+    expect(byJobId('j3').status).toBe('cancelled');
+    expect([byJobId('j4').percent, byJobId('j4').status]).toEqual([50, 'downloading']);
+
+    push({ ...done, j4: ev('completed', 100), j5: ev('completed', 100), j6: ev('error', 0, { error: 'x' }) });
+    await vi.waitFor(() => expect(downloadMock).toHaveBeenCalledTimes(4));
+    await vi.waitFor(() => expect(live().signal?.aborted).toBe(true)); // nada ativo: fecha o stream
+    expect(sseCalls()).toHaveLength(1);
+    expect(notifyMock.mock.calls.map(([n]) => n.title).filter((t) => t === 'Erro no download')).toHaveLength(1);
+  });
+
+  it('backend caiu no meio: jobs ativos viram erro claro em vez de ficarem presos', async () => {
     start(1);
     start(2);
-    await vi.waitFor(() => expect(streams.j1 && streams.j2).toBeDefined());
-    streams.j1.push({ status: 'downloading', percent: 30, message: '' });
+    await vi.waitFor(() => expect(Object.values(jobs()).filter((j) => j.jobId)).toHaveLength(2));
+    push({ j1: ev('downloading', 20), j2: ev('queued') });
+    await vi.waitFor(() => expect(byJobId('j1').percent).toBe(20));
+    live().fail(new TypeError('network error'));
+    await vi.waitFor(() => expect([byJobId('j1').status, byJobId('j2').status]).toEqual(['error', 'error']));
+    expect(byJobId('j1').error).toBe('Backend offline ou inacessível.');
+  });
+
+  it('job que o backend não conhece mais (reiniciado) vira erro quando o stream fecha', async () => {
+    start(1);
+    await vi.waitFor(() => expect(conns).toHaveLength(1));
+    push({ j1: ev('downloading', 5) });
+    await vi.waitFor(() => expect(byJobId('j1').percent).toBe(5));
+    start(2); // passa a ser seguido com esta conexão já aberta: ela pode fechar antes de vê-lo
+    await vi.waitFor(() => expect(byJobId('j2')).toBeDefined());
+    live().close();
+    await vi.waitFor(() => expect(conns).toHaveLength(2)); // reconecta: ainda há jobs ativos
+    push({}); // backend reiniciado: não conhece j1 nem j2
+    live().close();
+    await vi.waitFor(() => expect([byJobId('j1').status, byJobId('j2').status]).toEqual(['error', 'error']));
+    expect(byJobId('j1').error).toBe('Conexão com o backend interrompida.');
+    expect(conns).toHaveLength(2); // sem reconectar em loop
+  });
+
+  it('cancel grava "cancelled" sem notificar erro, mesmo com o backend confirmando depois', async () => {
+    start(1);
+    start(2);
+    await vi.waitFor(() => expect(Object.values(jobs()).filter((j) => j.jobId)).toHaveLength(2));
+    push({ j1: ev('downloading', 30), j2: ev('downloading', 10) });
     await vi.waitFor(() => expect(byJobId('j1').percent).toBe(30));
     listener({ type: 'cancel', id: byJobId('j1').id });
-    await vi.waitFor(() => expect(fetchMock.mock.calls.some(([, init]) => init?.method === 'DELETE')).toBe(true));
-    const deleted = fetchMock.mock.calls.filter(([, init]) => init?.method === 'DELETE').map(([url]) => url);
-    expect(deleted).toEqual(['http://127.0.0.1:8765/api/downloads/j1']);
-    expect(byJobId('j1')).toMatchObject({ status: 'cancelled', message: 'Cancelado' });
+    await vi.waitFor(() => expect(byJobId('j1')).toMatchObject({ status: 'cancelled', message: 'Cancelado' }));
 
-    streams.j2.push({ status: 'downloading', percent: 70, message: '' }); // o outro segue
+    push({ j1: ev('cancelled'), j2: ev('downloading', 70) }); // o outro segue
     await vi.waitFor(() => expect(byJobId('j2').percent).toBe(70));
     await new Promise((r) => setTimeout(r, 20));
-    expect(byJobId('j1').status).toBe('cancelled'); // o abort não virou erro
+    expect(byJobId('j1').status).toBe('cancelled');
     expect(notifyMock).not.toHaveBeenCalled();
     expect(badge).toBe('70%');
   });
@@ -354,23 +435,25 @@ describe('background: fila de downloads paralelos', () => {
       getAll: async () => [{ domain: '.youtube.com', hostOnly: false, path: '/', secure: true, session: true, name: 'SID', value: `v${++n}` }],
     };
     start(1, { useCookies: true, quality: '720p' });
-    await vi.waitFor(() => expect(streams.j1).toBeDefined());
-    streams.j1.push({ status: 'error', percent: 0, message: 'Erro', error: 'rede caiu' });
-    streams.j1.close();
+    await vi.waitFor(() => expect(byJobId('j1')).toBeDefined());
+    await vi.waitFor(() => expect(conns).toHaveLength(1));
+    push({ j1: ev('error', 0, { error: 'rede caiu' }) });
     await vi.waitFor(() => expect(byJobId('j1')?.status).toBe('error'));
     const { id, request } = byJobId('j1');
     expect(request).toMatchObject({ url: 'https://youtu.be/v1', quality: '720p', useCookies: true });
 
     listener({ type: 'retry', id });
-    await vi.waitFor(() => expect(streams.j2).toBeDefined());
+    await vi.waitFor(() => expect(jobs()[id]?.jobId).toBe('j2'));
     expect(Object.keys(jobs())).toEqual([id]); // mesmo item, sem duplicar
-    expect(jobs()[id]).toMatchObject({ jobId: 'j2', status: 'queued' });
+    expect(jobs()[id]).toMatchObject({ status: 'queued' });
     expect(jobs()[id].error).toBeUndefined();
     const posts = fetchMock.mock.calls.filter(([, init]) => init?.method === 'POST').map(([, init]) => JSON.parse(init.body));
     expect(posts.map((b) => [b.quality, b.cookies_netscape.includes('SID\tv1'), b.cookies_netscape.includes('SID\tv2')]))
       .toEqual([['720p', true, false], ['720p', false, true]]);
     delete (chrome as unknown as { cookies?: unknown }).cookies;
-    streams.j2.close();
+    await vi.waitFor(() => expect(conns).toHaveLength(2));
+    push({ j2: ev('cancelled') });
+    await vi.waitFor(() => expect(live().signal?.aborted).toBe(true));
   });
 
   it('dismiss remove só terminais; clearCompleted remove os concluídos', async () => {
@@ -381,5 +464,19 @@ describe('background: fila de downloads paralelos', () => {
     await vi.waitFor(() => expect(Object.keys(jobs())).toEqual(['a', 'c', 'd', 'e']));
     listener({ type: 'clearCompleted' });
     await vi.waitFor(() => expect(Object.keys(jobs())).toEqual(['c', 'd']));
+  });
+
+  // Por último: o modo legado vale até o service worker reiniciar
+  it('backend da Fase 2 (sem /api/downloads/events) cai no SSE por job', async () => {
+    fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (init?.method === 'POST') return new Response('{"job_id":"old1"}', { status: 202 });
+      if (url.endsWith('/api/downloads/events')) return new Response('{"detail":"Method Not Allowed"}', { status: 405 });
+      const event = { status: 'completed', percent: 100, message: 'ok', title: 'Antigo' };
+      return new Response(`data: ${JSON.stringify(event)}\n\n`, { headers: { 'Content-Type': 'text/event-stream' } });
+    });
+    start(1);
+    await vi.waitFor(() => expect(byJobId('old1')?.downloadId).toBe(42));
+    expect(fetchMock.mock.calls.map(([url]) => String(url))).toContain('http://127.0.0.1:8765/api/downloads/old1/events');
+    expect(byJobId('old1')).toMatchObject({ status: 'completed', title: 'Antigo' });
   });
 });

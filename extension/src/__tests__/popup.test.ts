@@ -74,7 +74,7 @@ const elements: Record<string, FakeElement> = {};
 /** Começa como no popup.html: painéis que nascem ocultos. */
 function resetDom() {
   for (const id in elements) delete elements[id];
-  for (const id of ['clip', 'jobs', 'clear-completed', 'active-flags', 'audio-only-row']) (elements[id] = new FakeElement()).hidden = true;
+  for (const id of ['clip', 'jobs', 'clear-completed', 'active-flags', 'audio-only-row', 'old-backend']) (elements[id] = new FakeElement()).hidden = true;
 }
 resetDom();
 vi.stubGlobal('document', {
@@ -494,7 +494,8 @@ describe('lista de downloads (fila)', () => {
     tab = { id: 10, url: 'https://site.com/x' };
     tabMedia = [];
     vi.mocked(fetch).mockImplementation(async (url) =>
-      new Response(JSON.stringify(String(url).endsWith('/api/probe') ? { is_live: false, has_drm: false, formats: [] } : { status: 'ok', clip: true })));
+      new Response(JSON.stringify(String(url).endsWith('/api/probe') ? { is_live: false, has_drm: false, formats: [] }
+        : { status: 'ok', clip: true, max_parallel_downloads: 2 })));
     vi.resetModules();
     await import('../popup/popup');
     await vi.waitFor(() => expect(elements['pref-parallel'].value).toBe('3'));
@@ -573,5 +574,19 @@ describe('lista de downloads (fila)', () => {
     elements['pref-parallel'].dispatch('change');
     await vi.waitFor(() => expect(puts().at(-1)).toEqual({ max_parallel_downloads: 5 }));
     expect(store.maxParallel).toBe(5);
+    expect(elements['old-backend'].hidden).toBe(true);
+  });
+
+  it('backend antigo (health sem max_parallel_downloads): aviso no ⚙ e nenhum PUT /api/settings', async () => {
+    vi.mocked(fetch).mockClear();
+    vi.mocked(fetch).mockImplementation(async () => new Response(JSON.stringify({ status: 'ok', clip: true })));
+    elements.settings.dispatch('submit');
+    await vi.waitFor(() => expect(elements['old-backend'].hidden).toBe(false));
+    expect(vi.mocked(fetch).mock.calls.map(([url]) => String(url))).toEqual(['http://127.0.0.1:8765/api/health']);
+
+    vi.mocked(fetch).mockRejectedValue(new TypeError('Failed to fetch')); // offline: o aviso é o de offline, não este
+    elements.settings.dispatch('submit');
+    await vi.waitFor(() => expect(elements.offline.hidden).toBe(false));
+    expect(elements['old-backend'].hidden).toBe(true);
   });
 });

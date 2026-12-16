@@ -80,6 +80,105 @@ async function errorDetail(res: Response): Promise<string> {
   return `HTTP ${res.status}`;
 }
 
+type Watcher = {
+  onEvent: (event: JobEvent) => Promise<void>;
+  signal: AbortSignal;
+  gen: number; // conexão compartilhada mais recente quando o job passou a ser seguido
+  last?: string; // último evento já gravado: snapshot repetido não vira gravação
+  resolve: (event: JobEvent | undefined) => void;
+  reject: (err: unknown) => void;
+};
+// jobId do backend → run() que espera por ele
+const watchers = new Map<string, Watcher>();
+let shared: AbortController | undefined; // o SSE único da fila
+let generation = 0;
+let legacy = false; // backend da Fase 2 sem /api/downloads/events: um SSE por job, como antes
+
+function closeShared(): void {
+  shared?.abort();
+  shared = undefined; // um job novo já abre outra conexão, sem esperar esta terminar de fechar
+}
+
+/**
+ * Segue um job até o estado terminal pelo SSE único da fila: o Chrome só abre 6 conexões HTTP/1.1 por origem, e um
+ * SSE por download travaria Cancelar, novos downloads e o probe com a fila cheia.
+ */
+function follow(base: string, jobId: string, signal: AbortSignal, onEvent: Watcher['onEvent']): Promise<JobEvent | undefined> {
+  if (legacy) return followOne(base, jobId, signal, onEvent);
+  return new Promise((resolve, reject) => {
+    watchers.set(jobId, { onEvent, signal, gen: generation, resolve, reject });
+    signal.addEventListener('abort', () => {
+      watchers.delete(jobId);
+      reject(signal.reason);
+      if (!watchers.size) closeShared();
+    });
+    void ensureEventStream(base);
+  });
+}
+
+/** Backend antigo: o SSE do próprio job. */
+async function followOne(base: string, jobId: string, signal: AbortSignal, onEvent: Watcher['onEvent']): Promise<JobEvent | undefined> {
+  const stream = await fetch(`${base}/api/downloads/${jobId}/events`, { signal });
+  if (!stream.ok || !stream.body) throw new Error(await errorDetail(stream));
+  let last: JobEvent | undefined;
+  for await (const event of readSse(stream.body)) {
+    last = event;
+    await onEvent(event);
+  }
+  return last;
+}
+
+/** Abre o SSE único se ainda não houver um; reconecta enquanto houver jobs sendo seguidos. */
+async function ensureEventStream(base: string): Promise<void> {
+  if (shared) return;
+  const controller = (shared = new AbortController());
+  const gen = ++generation;
+  const seen = new Set<string>();
+  try {
+    const res = await fetch(`${base}/api/downloads/events`, { signal: controller.signal });
+    if (res.status === 404 || res.status === 405) {
+      legacy = true;
+      for (const [jobId, w] of watchers) {
+        watchers.delete(jobId);
+        followOne(base, jobId, w.signal, w.onEvent).then(w.resolve, w.reject);
+      }
+      return;
+    }
+    if (!res.ok || !res.body) throw new Error(await errorDetail(res));
+    for await (const { jobs } of readSse<{ jobs: Record<string, JobEvent> }>(res.body)) {
+      for (const [jobId, event] of Object.entries(jobs)) {
+        seen.add(jobId);
+        const w = watchers.get(jobId);
+        const json = JSON.stringify(event);
+        if (!w || w.last === json) continue;
+        w.last = json;
+        await w.onEvent(event);
+        if (!TERMINAL.includes(event.status)) continue;
+        watchers.delete(jobId);
+        w.resolve(event);
+        if (!watchers.size) closeShared();
+      }
+    }
+    // O backend fecha quando tudo terminou. Job que já existia quando esta conexão abriu e não apareceu sumiu do
+    // backend (reiniciado): erro em vez de ficar preso; os criados durante a conexão seguem na próxima
+    for (const [jobId, w] of watchers) {
+      if (w.gen >= gen || seen.has(jobId)) continue;
+      watchers.delete(jobId);
+      w.reject(new Error('Conexão com o backend interrompida.'));
+    }
+  } catch (err) {
+    if (controller.signal.aborted) return; // fechado por não haver mais o que seguir
+    // Backend caiu no meio: os jobs seguidos viram erro (Repetir resolve), nada fica "baixando" para sempre
+    for (const [jobId, w] of watchers) {
+      watchers.delete(jobId);
+      w.reject(err);
+    }
+  } finally {
+    if (shared === controller) shared = undefined;
+  }
+  if (watchers.size) void ensureEventStream(base);
+}
+
 async function run(id: string, request: StartMessage): Promise<void> {
   const {
     url, quality, useCookies, startTime, endTime, headers, directMedia,
@@ -130,14 +229,7 @@ async function run(id: string, request: StartMessage): Promise<void> {
     if (signal.aborted) return void (await deleteJob(jobId));
     await setState({ jobId });
 
-    const stream = await fetch(`${base}/api/downloads/${jobId}/events`, { signal });
-    if (!stream.ok || !stream.body) throw new Error(await errorDetail(stream));
-
-    let last: JobEvent | undefined;
-    for await (const event of readSse(stream.body)) {
-      last = event;
-      await setState(event);
-    }
+    const last = await follow(base, jobId, signal, setState);
 
     if (last?.status === 'completed') {
       const downloadId = await chrome.downloads.download({ url: `${base}/api/downloads/${jobId}/file` });

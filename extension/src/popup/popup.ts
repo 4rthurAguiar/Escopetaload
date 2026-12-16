@@ -76,6 +76,7 @@ const prefThrottle = $<HTMLInputElement>('pref-throttle-youtube');
 const audioOnlyRow = $('audio-only-row');
 const audioOnlySite = $<HTMLInputElement>('audio-only-site');
 const prefParallel = $<HTMLSelectElement>('pref-parallel');
+const oldBackend = $('old-backend');
 
 let tabId: number | undefined;
 let pageUrl = '';
@@ -414,12 +415,12 @@ async function syncParallel(): Promise<void> {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ max_parallel_downloads: maxParallel ?? 2 }),
-  }).catch(() => {}); // offline ou backend antigo: vale o padrão dele
+  }).catch(() => {}); // caiu entre o health e aqui: vale o padrão do backend
 }
 
 async function checkHealth(): Promise<void> {
   const backendUrl = await getBackendUrl();
-  let health: { ffmpeg?: boolean; clip?: boolean } | null = null;
+  let health: { ffmpeg?: boolean; clip?: boolean; max_parallel_downloads?: number } | null = null;
   try {
     const res = await fetch(`${backendUrl}/api/health`, { signal: AbortSignal.timeout(3000) });
     if (res.ok) health = await res.json();
@@ -432,7 +433,10 @@ async function checkHealth(): Promise<void> {
   backendStatus.textContent = ok ? 'Conectado' : 'Offline';
   backendStatus.className = `pill ${ok ? 'online' : 'offline'}`;
   offline.hidden = ok;
-  if (ok) void syncParallel();
+  // Respondeu sem o campo da Fase 3: backend antigo ainda rodando (sem fila, PUT /api/settings daria 404/405)
+  const queue = health?.max_parallel_downloads !== undefined;
+  oldBackend.hidden = !ok || queue;
+  if (queue) void syncParallel();
 }
 
 async function init(): Promise<void> {

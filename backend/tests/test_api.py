@@ -404,3 +404,26 @@ class TestQueue(unittest.TestCase):
             self.assertEqual((job.status, job.error), ("cancelled", None))  # FFmpeg morto não vira erro
             self.assertEqual(jobs.jobs[other].status, "queued")
             jobs.cancel(jobs.jobs[other])
+
+    def test_single_stream_for_all_jobs(self):
+        gate = Gate()
+        jobs.set_max_parallel(2)
+        with gate.patch():
+            ids = [self.post(n) for n in range(3)]  # 2 baixando + 1 na fila
+            wait_until(lambda: len(gate.running) == 2)
+            # "events" não é um job_id: a rota da fila não conflita com /{job_id}/events
+            self.assertEqual(self.client.get("/api/downloads/events/events").status_code, 404)
+            threading.Timer(0.2, gate.release.set).start()
+            with self.client.stream("GET", "/api/downloads/events") as resp:
+                self.assertTrue(resp.headers["content-type"].startswith("text/event-stream"))
+                snapshots = [json.loads(line[6:])["jobs"] for line in resp.iter_lines() if line.startswith("data: ")]
+        self.assertEqual(set(snapshots[0]), set(ids))
+        self.assertEqual(sorted(e["status"] for e in snapshots[0].values()), ["queued", "queued", "queued"])
+        # o stream acaba sozinho depois de mandar o estado terminal de todos
+        self.assertEqual({e["status"] for e in snapshots[-1].values()}, {"completed"})
+        self.assertEqual(read_events(self.client, ids[0])[-1]["status"], "completed")  # rota por job intacta
+
+    def test_single_stream_closes_right_away_without_active_jobs(self):
+        with self.client.stream("GET", "/api/downloads/events") as resp:
+            lines = [line for line in resp.iter_lines() if line.startswith("data: ")]
+        self.assertEqual(lines, ['data: {"jobs": {}}'])

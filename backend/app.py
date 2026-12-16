@@ -192,6 +192,25 @@ def probe_media(req: ProbeRequest):
     return result
 
 
+@router.get("/events")
+async def all_download_events():
+    """SSE único com o estado de todos os jobs: o Chrome só abre 6 conexões HTTP/1.1 por origem, um SSE por
+    download travaria Cancelar, novos downloads e o probe. Fecha quando tudo terminou (lista vazia inclusive)."""
+
+    async def stream():
+        last, last_sent = None, 0.0
+        while True:
+            snapshot = {job.id: job.event() for job in list(jobs.jobs.values())}
+            if snapshot != last or time.monotonic() - last_sent >= HEARTBEAT_SECONDS:
+                yield f"data: {json.dumps({'jobs': snapshot}, ensure_ascii=False)}\n\n"
+                last, last_sent = snapshot, time.monotonic()
+            if all(event["status"] in jobs.TERMINAL for event in snapshot.values()):
+                return
+            await asyncio.sleep(POLL_SECONDS)
+
+    return StreamingResponse(stream(), media_type="text/event-stream", headers={"Cache-Control": "no-cache"})
+
+
 @router.get("/{job_id}/events")
 async def download_events(job_id: str):
     job = get_job(job_id)

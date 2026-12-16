@@ -2,7 +2,7 @@
 
 import type { JobEvent } from './types';
 
-export async function* readSse(body: ReadableStream<Uint8Array>): AsyncGenerator<JobEvent> {
+export async function* readSse<T = JobEvent>(body: ReadableStream<Uint8Array>): AsyncGenerator<T> {
   const reader = body.getReader();
   const decoder = new TextDecoder();
   let buffer = '';
@@ -18,7 +18,7 @@ export async function* readSse(body: ReadableStream<Uint8Array>): AsyncGenerator
         .filter((line) => line.startsWith('data:'))
         .map((line) => line.slice(5).trimStart())
         .join('\n');
-      if (data) yield JSON.parse(data) as JobEvent;
+      if (data) yield JSON.parse(data) as T;
     }
   }
 }

@@ -52,6 +52,7 @@ O aplicativo desktop original (CustomTkinter) continua em `meu_video_downloader/
 - **Menu de contexto:** clique direito num vídeo, áudio, link ou na página → **Baixar com EscopetaLoad** ou **Baixar áudio (MP3) com EscopetaLoad**, com as preferências salvas no ⚙ (vídeos `blob:` caem para a página, que o `yt-dlp` resolve).
 - **Atalhos de teclado:** `Alt+↑` abre o EscopetaLoad e `Alt+↓` baixa a mídia principal da aba (a página no YouTube/Instagram; nos outros sites a mídia detectada: player Spalla, HLS/DASH ou a mais recente). Troque em `chrome://extensions/shortcuts`.
 - **Aparência (⚙ → Aparência):** tema **Escuro** (padrão), **Claro** ou **Sistema**, tamanho da fonte (**Padrão**, **Grande**, **Muito grande**) e do popup (**Pequeno**, **Médio**, **Grande**); vale também para a página de Histórico.
+- **Efeitos sonoros:** a escopeta engatilha ao iniciar um download (botões, Repetir, Histórico, menu de contexto ou `Alt+↓`) e atira ao concluir, mesmo com o popup fechado (documento `offscreen` do Chrome). Desative em **⚙ → Efeitos sonoros da escopeta**.
 
 ### 🔒 Por que a extensão pede acesso a todos os sites (`<all_urls>` + `webRequest`)
 

@@ -10,7 +10,7 @@ import { getJobs, getMedia, registerSniffer, sameMedia, serial, updateBadge } fr
 import { readSse } from './sse';
 import {
   PRESETS, TERMINAL, YOUTUBE_THROTTLE, getBackendUrl,
-  type BgMessage, type JobEvent, type JobState, type MediaItem, type Quality, type SiteRule, type StartMessage,
+  type BgMessage, type JobEvent, type JobState, type MediaItem, type Quality, type SiteRule, type Sound, type StartMessage,
 } from './types';
 import { hostname, isInstagramUrl, isValidUrl, isYoutubeUrl } from './validators';
 
@@ -89,6 +89,27 @@ async function retry(id: string): Promise<void> {
 /** DELETE no backend: cancela de verdade (inclusive o FFmpeg) ou descarta o job; offline não importa aqui. */
 async function deleteJob(jobId: string): Promise<void> {
   await fetch(`${await getBackendUrl()}/api/downloads/${jobId}`, { method: 'DELETE' }).catch(() => {});
+}
+
+let creatingOffscreen: Promise<void> | undefined; // downloads paralelos iniciando juntos criam um documento só
+
+/** Toca um efeito no documento offscreen (o service worker não tem Audio); som nunca quebra um download. */
+async function playSound(sound: Sound): Promise<void> {
+  try {
+    const { soundEnabled } = (await chrome.storage.local.get('soundEnabled')) as { soundEnabled?: boolean };
+    if (soundEnabled === false || !chrome.offscreen) return;
+    creatingOffscreen ??= (async () => {
+      if (await chrome.offscreen.hasDocument?.()) return;
+      await chrome.offscreen.createDocument({
+        url: 'offscreen/offscreen.html', reasons: ['AUDIO_PLAYBACK'],
+        justification: 'Tocar efeitos sonoros de início e conclusão de download',
+      }).catch(() => {}); // já existe (outro contexto criou antes)
+    })().finally(() => (creatingOffscreen = undefined));
+    await creatingOffscreen;
+    await chrome.runtime.sendMessage({ type: 'playSound', sound } satisfies BgMessage);
+  } catch {
+    // sem receptor ou API indisponível: segue sem som
+  }
 }
 
 function notify(title: string, message: string): void {
@@ -214,6 +235,7 @@ async function run(id: string, request: StartMessage): Promise<void> {
   const { signal } = controller;
   // Depois de Cancelar nada mais é gravado: o "cancelled" não pode virar progresso ou erro
   const setState = (patch: Partial<JobState>) => (signal.aborted ? Promise.resolve() : patchJob(id, patch));
+  void playSound('cock');
   const base = await getBackendUrl();
   let jobId: string | undefined;
 
@@ -271,6 +293,7 @@ async function run(id: string, request: StartMessage): Promise<void> {
       const downloadId = await chrome.downloads.download(filename ? { ...file, filename } : file)
         .catch((err) => (filename ? chrome.downloads.download(file) : Promise.reject(err)));
       await setState({ downloadId });
+      void playSound('fire');
       notify('Download concluído', last.title ?? last.filename ?? '');
       // Falha do histórico (ex.: storage cheio) não pode virar erro de um download que já terminou
       await recordHistory({

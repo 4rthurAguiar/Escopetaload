@@ -14,6 +14,7 @@ export default defineConfig({
       input: {
         popup: resolve(dir, 'src/popup/popup.html'),
         history: resolve(dir, 'src/history/history.html'),
+        offscreen: resolve(dir, 'src/offscreen/offscreen.html'),
         background: resolve(dir, 'src/background.ts'),
       },
       // O manifest aponta para background.js, então o nome não pode ter hash

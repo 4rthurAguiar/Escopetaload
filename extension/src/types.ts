@@ -97,7 +97,11 @@ export type BgMessage =
   | { type: 'cancel'; id: string }
   | { type: 'retry'; id: string }
   | { type: 'dismiss'; id: string }
-  | { type: 'clearCompleted' };
+  | { type: 'clearCompleted' }
+  | { type: 'playSound'; sound: Sound }; // do service worker para o documento offscreen
+
+/** Efeitos da escopeta: engatilhar ao iniciar um download, atirar ao concluir. */
+export type Sound = 'cock' | 'fire';
 
 /** Mídia capturada pelo sniffer numa aba (chrome.storage.session, chave "media_<tabId>"). */
 export interface MediaItem {

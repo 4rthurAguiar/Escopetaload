@@ -26,13 +26,23 @@ const setPanelBehavior = async (behavior: unknown) => void (panelBehavior = beha
 const fetchMock = vi.fn();
 const notifyMock = vi.fn();
 const downloadMock = vi.fn(async (_options: chrome.downloads.DownloadOptions) => 42);
+let offscreenOpen = false;
+// lenta de propósito: inícios simultâneos chegam enquanto o documento ainda está sendo criado
+const createDocument = vi.fn(async (_params: chrome.offscreen.CreateParameters) => {
+  await new Promise((r) => setTimeout(r, 10));
+  offscreenOpen = true;
+});
+const sendMessage = vi.fn(async (_msg: BgMessage) => {});
+const sounds = () => sendMessage.mock.calls.map(([m]) => (m.type === 'playSound' ? m.sound : m.type));
 
 vi.stubGlobal('fetch', fetchMock);
 vi.stubGlobal('chrome', {
   runtime: {
     onMessage: { addListener: (fn: typeof listener) => (listener = fn) },
     onInstalled: { addListener: (fn: typeof onInstalled) => (onInstalled = fn) },
+    sendMessage,
   },
+  offscreen: { hasDocument: async () => offscreenOpen, createDocument },
   contextMenus: {
     removeAll: (done: () => void) => done(),
     create: menuCreate,
@@ -525,6 +535,39 @@ describe('background: fila de downloads paralelos (1 SSE compartilhado)', () => 
     await vi.waitFor(() => expect(Object.keys(jobs())).toEqual(['a', 'c', 'd', 'e']));
     listener({ type: 'clearCompleted' });
     await vi.waitFor(() => expect(Object.keys(jobs())).toEqual(['c', 'd']));
+  });
+
+  it('sons: engatilha a cada início (1 offscreen só), atira 1x só no concluído; desligado em ⚙ silencia', async () => {
+    offscreenOpen = false;
+    createDocument.mockClear();
+    sendMessage.mockClear();
+    start(1);
+    start(2);
+    start(3);
+    await vi.waitFor(() => expect(Object.values(jobs()).filter((j) => j.jobId)).toHaveLength(3));
+    await vi.waitFor(() => expect(sounds()).toEqual(['cock', 'cock', 'cock']));
+    expect(createDocument).toHaveBeenCalledTimes(1);
+    expect(createDocument.mock.calls[0][0]).toMatchObject({ url: 'offscreen/offscreen.html', reasons: ['AUDIO_PLAYBACK'] });
+
+    listener({ type: 'cancel', id: byJobId('j3').id });
+    await vi.waitFor(() => expect(byJobId('j3').status).toBe('cancelled'));
+    const done = { j1: ev('completed', 100), j2: ev('error', 0, { error: 'x' }), j3: ev('cancelled') };
+    push(done);
+    push(done); // snapshot repetido não atira de novo
+    await vi.waitFor(() => expect([byJobId('j1').downloadId, byJobId('j2').status]).toEqual([42, 'error']));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(sounds()).toEqual(['cock', 'cock', 'cock', 'fire']);
+    expect(createDocument).toHaveBeenCalledTimes(1); // já aberto: reaproveitado
+
+    sendMessage.mockClear();
+    local.soundEnabled = false;
+    start(4);
+    await vi.waitFor(() => expect(conns).toHaveLength(2));
+    push({ j4: ev('completed', 100) });
+    await vi.waitFor(() => expect(byJobId('j4').downloadId).toBe(42));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(sendMessage).not.toHaveBeenCalled();
+    delete local.soundEnabled;
   });
 
   // Por último: o modo legado vale até o service worker reiniciar

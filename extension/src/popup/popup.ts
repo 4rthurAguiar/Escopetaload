@@ -61,6 +61,7 @@ const prefOriginalAudio = $<HTMLInputElement>('pref-original-audio');
 const prefSubtitles = $<HTMLInputElement>('pref-subtitles');
 const prefSubtitleLangs = $<HTMLInputElement>('pref-subtitle-langs');
 const prefThrottle = $<HTMLInputElement>('pref-throttle-youtube');
+const prefSound = $<HTMLInputElement>('pref-sound');
 const audioOnlyRow = $('audio-only-row');
 const audioOnlySite = $<HTMLInputElement>('audio-only-site');
 const prefParallel = $<HTMLSelectElement>('pref-parallel');
@@ -484,7 +485,7 @@ async function init(): Promise<void> {
 
   const prefs = await chrome.storage.local.get([
     'quality', 'useCookies', 'container', 'audioLangs', 'preferOriginalAudio', 'subtitles', 'subtitleLangs',
-    'throttleYoutube', 'audioOnlySites', 'maxParallel', 'defaultSubfolder', 'siteRules', ...appearance.map(([, key]) => key),
+    'throttleYoutube', 'soundEnabled', 'audioOnlySites', 'maxParallel', 'defaultSubfolder', 'siteRules', ...appearance.map(([, key]) => key),
   ]);
   const { historyEnabled, historyDays } = await loadHistory();
   prefHistory.checked = historyEnabled;
@@ -498,6 +499,7 @@ async function init(): Promise<void> {
   prefSubtitles.checked = !!prefs.subtitles;
   prefSubtitleLangs.value = ((prefs.subtitleLangs as string[] | undefined) ?? []).join(', ');
   prefThrottle.checked = !!prefs.throttleYoutube;
+  prefSound.checked = prefs.soundEnabled !== false; // ligado por padrão
   audioOnlySites = (prefs.audioOnlySites as string[] | undefined) ?? [];
   siteRules = (prefs.siteRules as SiteRule[] | undefined) ?? [];
   renderRules();
@@ -734,7 +736,7 @@ for (const [input, key] of [[prefAudioLangs, 'audioLangs'], [prefSubtitleLangs, 
     void chrome.storage.local.set({ [key]: langs });
   });
 }
-for (const [input, key] of [[prefOriginalAudio, 'preferOriginalAudio'], [prefSubtitles, 'subtitles'], [prefThrottle, 'throttleYoutube']] as const) {
+for (const [input, key] of [[prefOriginalAudio, 'preferOriginalAudio'], [prefSubtitles, 'subtitles'], [prefThrottle, 'throttleYoutube'], [prefSound, 'soundEnabled']] as const) {
   input.addEventListener('change', () => void chrome.storage.local.set({ [key]: input.checked }));
 }
 

@@ -322,6 +322,13 @@ it('cabeçalho: Histórico abre a página; ⚙ salva o histórico local (opt-in,
   await vi.waitFor(() => expect([store.historyEnabled, store.historyDays]).toEqual([true, 90]));
 });
 
+it('⚙ efeitos sonoros: ligado por padrão e salvo em soundEnabled', async () => {
+  expect(elements['pref-sound'].checked).toBe(true);
+  elements['pref-sound'].checked = false;
+  elements['pref-sound'].dispatch('change');
+  await vi.waitFor(() => expect(store.soundEnabled).toBe(false));
+});
+
 it('download leva a página da aba como origem (sourceUrl) só quando a mídia é desta aba', () => {
   elements.url.value = sniffed.url; // stream do CDN capturado nesta aba
   clickDownload();

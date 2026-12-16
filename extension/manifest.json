@@ -22,7 +22,7 @@
     "type": "module"
   },
   "side_panel": { "default_path": "popup/popup.html?dock=sidebar" },
-  "permissions": ["activeTab", "downloads", "storage", "notifications", "scripting", "webRequest", "sidePanel", "contextMenus"],
+  "permissions": ["activeTab", "downloads", "storage", "notifications", "scripting", "webRequest", "sidePanel", "contextMenus", "offscreen"],
   "host_permissions": ["http://127.0.0.1/*", "http://localhost/*", "<all_urls>"],
   "optional_permissions": ["cookies"],
   "commands": {

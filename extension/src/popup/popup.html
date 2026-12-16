@@ -49,7 +49,43 @@
           <option value="90">90 dias</option>
           <option value="0">Nunca</option>
         </select>
+        <label for="pref-subfolder">Subpasta padrão (em Downloads/)</label>
+        <input id="pref-subfolder" type="text" placeholder="EscopetaLoad" autocomplete="off" />
         <p id="old-backend" class="hint warn" hidden>O backend conectado é antigo e não tem fila nem cancelamento real: reinicie o backend a partir da pasta da Fase 3.</p>
+      </fieldset>
+      <fieldset id="rules" class="prefs">
+        <legend>Regras por site</legend>
+        <p class="hint">Valem para o domínio e seus subdomínios. Template: {titulo} {canal} {site} {qualidade} {data}; use / para subpasta.</p>
+        <ul id="rule-list" class="rule-list"></ul>
+        <label for="rule-domain">Domínio</label>
+        <input id="rule-domain" type="text" placeholder="youtube.com" autocomplete="off" />
+        <label for="rule-subfolder">Subpasta</label>
+        <input id="rule-subfolder" type="text" placeholder="YouTube" autocomplete="off" />
+        <label for="rule-template">Template</label>
+        <input id="rule-template" type="text" placeholder="{canal} - {titulo}" autocomplete="off" />
+        <label class="check"><input id="rule-audio" type="checkbox" /> Só áudio</label>
+        <button id="rule-add" type="button" class="chip">Adicionar</button>
+      </fieldset>
+      <fieldset class="prefs">
+        <legend>Aparência</legend>
+        <label for="pref-theme">Tema</label>
+        <select id="pref-theme">
+          <option value="dark">Escuro</option>
+          <option value="light">Claro</option>
+          <option value="system">Sistema</option>
+        </select>
+        <label for="pref-font">Tamanho da fonte</label>
+        <select id="pref-font">
+          <option value="normal">Padrão</option>
+          <option value="large">Grande</option>
+          <option value="xlarge">Muito grande</option>
+        </select>
+        <label for="pref-size">Tamanho do popup</label>
+        <select id="pref-size">
+          <option value="small">Pequeno</option>
+          <option value="medium" selected>Médio</option>
+          <option value="large">Grande</option>
+        </select>
       </fieldset>
       <label for="backend-url">URL do Backend local</label>
       <input id="backend-url" type="url" placeholder="http://127.0.0.1:8765" />

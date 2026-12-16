@@ -10,3 +10,18 @@ export function el<K extends keyof HTMLElementTagNameMap>(
   node.append(...children);
   return node;
 }
+
+const APPEARANCE = { theme: 'dark', fontSize: 'normal', popupSize: 'medium' };
+
+/** Tema, fonte e tamanho do ⚙ viram data-theme/data-font/data-size no <html>; segue mudanças feitas em outra página. */
+export function initAppearance(): void {
+  const apply = async () => {
+    const saved = await chrome.storage.local.get(Object.keys(APPEARANCE));
+    const { theme, fontSize, popupSize } = { ...APPEARANCE, ...saved } as typeof APPEARANCE;
+    Object.assign(document.documentElement.dataset, { theme, font: fontSize, size: popupSize });
+  };
+  void apply();
+  chrome.storage.local.onChanged.addListener((changes) => {
+    if (Object.keys(APPEARANCE).some((key) => key in changes)) void apply();
+  });
+}

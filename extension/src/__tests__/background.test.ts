@@ -15,6 +15,11 @@ let session: Record<string, unknown> = {};
 let badge = '';
 let badgeColor = '';
 let activeTab = 1;
+let activeUrl: string | undefined;
+let onInstalled: () => void;
+let onMenuClick: (info: Partial<chrome.contextMenus.OnClickData>, tab?: Partial<chrome.tabs.Tab>) => void;
+let onCommand: (command: string) => void;
+const menuCreate = vi.fn();
 let local: Record<string, unknown> = { dockMode: 'sidebar' }; // chrome.storage.local
 let panelBehavior: unknown; // fora de vi.fn: o import roda antes dos testes, que limpam os mocks
 const setPanelBehavior = async (behavior: unknown) => void (panelBehavior = behavior);
@@ -24,7 +29,16 @@ const downloadMock = vi.fn(async (_options: chrome.downloads.DownloadOptions) =>
 
 vi.stubGlobal('fetch', fetchMock);
 vi.stubGlobal('chrome', {
-  runtime: { onMessage: { addListener: (fn: typeof listener) => (listener = fn) } },
+  runtime: {
+    onMessage: { addListener: (fn: typeof listener) => (listener = fn) },
+    onInstalled: { addListener: (fn: typeof onInstalled) => (onInstalled = fn) },
+  },
+  contextMenus: {
+    removeAll: (done: () => void) => done(),
+    create: menuCreate,
+    onClicked: { addListener: (fn: typeof onMenuClick) => (onMenuClick = fn) },
+  },
+  commands: { onCommand: { addListener: (fn: typeof onCommand) => (onCommand = fn) } },
   storage: {
     local: {
       get: async (keys: string | string[]) => structuredClone(Object.fromEntries([keys].flat().filter((k) => k in local).map((k) => [k, local[k]]))),
@@ -57,7 +71,7 @@ vi.stubGlobal('chrome', {
     onCompleted: { addListener: (fn: typeof onCompleted) => (onCompleted = fn) },
   },
   tabs: {
-    query: async () => [{ id: activeTab }],
+    query: async () => [{ id: activeTab, url: activeUrl }],
     onRemoved: { addListener: (fn: typeof onRemoved) => (onRemoved = fn) },
     onActivated: { addListener: () => {} },
   },
@@ -525,5 +539,132 @@ describe('background: fila de downloads paralelos (1 SSE compartilhado)', () => 
     await vi.waitFor(() => expect(byJobId('old1')?.downloadId).toBe(42));
     expect(fetchMock.mock.calls.map(([url]) => String(url))).toContain('http://127.0.0.1:8765/api/downloads/old1/events');
     expect(byJobId('old1')).toMatchObject({ status: 'completed', title: 'Antigo' });
+  });
+});
+
+describe('background: Fase 5 (nome/subpasta, menu de contexto, Alt+Down)', () => {
+  const completed = (extra: object = {}) => ({ status: 'completed', percent: 100, message: 'Concluído', title: 'Aula 1', filename: 'Aula 1 [x].mp4', ...extra });
+  // SSE único da fila ou, depois do teste do backend da Fase 2 (estado do módulo), o SSE por job
+  const backend = (event = completed()) => fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+    if (init?.method === 'POST') return new Response('{"job_id":"j1"}', { status: 202 });
+    const data = url.endsWith('/api/downloads/events') ? { jobs: { j1: event } } : event;
+    return new Response(`data: ${JSON.stringify(data)}\n\n`, { headers: { 'Content-Type': 'text/event-stream' } });
+  });
+  const posted = () => JSON.parse(fetchMock.mock.calls[0][1]!.body);
+
+  beforeEach(() => {
+    state = undefined;
+    session = {};
+    local = {};
+    activeTab = 1;
+    activeUrl = undefined;
+    fetchMock.mockReset();
+    downloadMock.mockReset();
+    downloadMock.mockResolvedValue(42);
+    notifyMock.mockReset();
+  });
+
+  it('concluído: filename com subpasta da regra e template ({canal} do backend); Renomear vence o template', async () => {
+    local = { defaultSubfolder: 'EscopetaLoad', siteRules: [{ domain: 'youtube.com', subfolder: 'YouTube', template: '{canal} - {titulo}' }] };
+    backend(completed({ channel: 'Prof' }));
+    listener({ type: 'start', url: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ', quality: 'best', useCookies: false });
+    await settle();
+    expect(downloadMock).toHaveBeenLastCalledWith({ url: 'http://127.0.0.1:8765/api/downloads/j1/file', filename: 'YouTube/Prof - Aula 1.mp4' });
+    expect(posted()).not.toHaveProperty('customName'); // não vai ao backend
+
+    state = undefined;
+    fetchMock.mockReset();
+    backend(completed({ channel: 'Prof' }));
+    listener({ type: 'start', url: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ', quality: 'best', useCookies: false, customName: 'Meu nome' });
+    await settle();
+    expect(downloadMock).toHaveBeenLastCalledWith(expect.objectContaining({ filename: 'YouTube/Meu nome.mp4' }));
+
+    // Outro site: só a subpasta padrão com o nome do backend; sem nada configurado, sem filename
+    for (const [prefs, expected] of [[{ defaultSubfolder: 'EscopetaLoad' }, 'EscopetaLoad/Aula 1 [x].mp4'], [{}, undefined]] as const) {
+      local = { ...prefs };
+      state = undefined;
+      fetchMock.mockReset();
+      backend();
+      listener({ type: 'start', url: 'https://site.com/v', quality: 'best', useCookies: false });
+      await settle();
+      expect(downloadMock.mock.lastCall![0].filename).toBe(expected);
+    }
+  });
+
+  it('nome recusado pelo Chrome: baixa de novo sem filename e não perde o download', async () => {
+    local = { defaultSubfolder: 'EscopetaLoad' };
+    downloadMock.mockRejectedValueOnce(new Error('Invalid filename'));
+    backend();
+    listener({ type: 'start', url: 'https://site.com/v', quality: 'best', useCookies: false });
+    expect((await settle())?.status).toBe('completed');
+    await vi.waitFor(() => expect(state?.downloadId).toBe(42));
+    expect(downloadMock.mock.calls.map(([o]) => o.filename)).toEqual(['EscopetaLoad/Aula 1 [x].mp4', undefined]);
+  });
+
+  it('menu de contexto: cria os 2 itens e baixa com as preferências salvas (vídeo blob: cai para a página)', async () => {
+    onInstalled();
+    expect(menuCreate.mock.calls.map(([o]) => [o.id, o.contexts])).toEqual([
+      ['escopeta-download', ['video', 'audio', 'link', 'page']],
+      ['escopeta-audio', ['video', 'audio', 'link', 'page']],
+    ]);
+
+    local = { quality: '720p', container: 'mkv', siteRules: [{ domain: 'escola.com', audioOnly: true }] };
+    backend();
+    onMenuClick({ menuItemId: 'escopeta-download', srcUrl: 'blob:https://site.com/123' }, { id: 1, url: 'https://site.com/aula' });
+    await settle();
+    expect(posted()).toEqual({ url: 'https://site.com/aula', quality: '720p', container: 'mkv' });
+
+    // Link: a URL do link; regra "Só áudio" do domínio vira MP3
+    state = undefined;
+    fetchMock.mockReset();
+    backend();
+    onMenuClick({ menuItemId: 'escopeta-download', linkUrl: 'https://escola.com/aula/2' }, { id: 1, url: 'https://site.com/' });
+    expect((await settle())?.request?.sourceUrl).toBeUndefined();
+    expect(posted()).toMatchObject({ url: 'https://escola.com/aula/2', quality: 'audio' }); // a aba não é a origem do link
+
+    // "Baixar áudio (MP3)" num vídeo capturado pelo sniffer: headers do site e direct_media
+    state = undefined;
+    fetchMock.mockReset();
+    backend();
+    session.media_1 = [{ url: 'https://cdn.site.com/v.mp4?token=2', ext: 'mp4', headers: { Referer: 'https://site.com/' } }];
+    onMenuClick({ menuItemId: 'escopeta-audio', srcUrl: 'https://cdn.site.com/v.mp4?token=1' }, { id: 1, url: 'https://site.com/aula' });
+    expect((await settle())?.request?.sourceUrl).toBe('https://site.com/aula');
+    expect(posted()).toMatchObject({ quality: 'audio', headers: { Referer: 'https://site.com/' }, direct_media: true });
+  });
+
+  it('menu de contexto sem URL válida: só avisa', async () => {
+    onMenuClick({ menuItemId: 'escopeta-download', srcUrl: 'blob:x' }, { id: 1, url: 'chrome://newtab' });
+    await vi.waitFor(() => expect(notifyMock).toHaveBeenCalled());
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('Alt+Down: YouTube pela página; outro site pela mídia principal do sniffer; nada válido avisa', async () => {
+    activeUrl = 'https://www.youtube.com/watch?v=dQw4w9WgXcQ';
+    local = { throttleYoutube: true };
+    session.media_1 = [{ url: 'https://cdn.x.com/a.mp4', ext: 'mp4', headers: {} }];
+    backend();
+    onCommand('download-main');
+    await settle();
+    expect(posted()).toEqual({ url: activeUrl, quality: 'best', throttle_rate: 2_000_000 });
+
+    state = undefined;
+    fetchMock.mockReset();
+    backend();
+    activeUrl = 'https://escola.com/aula';
+    session.media_1 = [
+      { url: 'https://cdn.escola.com/a.m3u8', ext: 'm3u8', headers: { Referer: 'https://escola.com/' } },
+      { url: 'https://cdn.escola.com/b.mp4', ext: 'mp4', headers: {} },
+    ];
+    onCommand('download-main');
+    await settle();
+    expect(posted()).toMatchObject({ url: 'https://cdn.escola.com/a.m3u8', headers: { Referer: 'https://escola.com/' }, direct_media: true });
+
+    state = undefined;
+    fetchMock.mockReset();
+    activeUrl = 'chrome://extensions';
+    session = {};
+    onCommand('download-main');
+    await vi.waitFor(() => expect(notifyMock).toHaveBeenCalledWith(expect.objectContaining({ title: 'Nada para baixar' })));
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 });

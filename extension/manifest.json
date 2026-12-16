@@ -22,7 +22,11 @@
     "type": "module"
   },
   "side_panel": { "default_path": "popup/popup.html?dock=sidebar" },
-  "permissions": ["activeTab", "downloads", "storage", "notifications", "scripting", "webRequest", "sidePanel"],
+  "permissions": ["activeTab", "downloads", "storage", "notifications", "scripting", "webRequest", "sidePanel", "contextMenus"],
   "host_permissions": ["http://127.0.0.1/*", "http://localhost/*", "<all_urls>"],
-  "optional_permissions": ["cookies"]
+  "optional_permissions": ["cookies"],
+  "commands": {
+    "_execute_action": { "suggested_key": { "default": "Alt+Up" }, "description": "Abrir EscopetaLoad" },
+    "download-main": { "suggested_key": { "default": "Alt+Down" }, "description": "Baixar mídia principal da aba" }
+  }
 }

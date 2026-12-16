@@ -26,7 +26,7 @@ def fake_download(self, url, quality="best", cookies_netscape=None, start_time=N
     path = os.path.join(self.output_dir, "Teste [dQw4w9WgXcQ].mp4")
     with open(path, "wb") as f:
         f.write(b"video-bytes")
-    return {"path": path, "title": "Teste", "filename": os.path.basename(path)}
+    return {"path": path, "title": "Teste", "filename": os.path.basename(path), "channel": "Canal Teste"}
 
 
 def wait_until(condition, timeout=5.0):
@@ -132,6 +132,7 @@ class TestApi(unittest.TestCase):
         events = read_events(self.client, job_id)
         self.assertEqual(events[-1]["status"], "completed")
         self.assertEqual(events[-1]["filename"], "Teste [dQw4w9WgXcQ].mp4")
+        self.assertEqual(events[-1]["channel"], "Canal Teste")
         self.assertEqual(events[-1]["percent"], 100.0)
 
         file_resp = self.client.get(f"/api/downloads/{job_id}/file")

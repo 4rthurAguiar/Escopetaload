@@ -37,6 +37,7 @@ class Job:
     message: str = "Na fila..."
     title: Optional[str] = None
     filename: Optional[str] = None
+    channel: Optional[str] = None
     error: Optional[str] = None
     path: Optional[str] = None
     cancel_event: threading.Event = field(default_factory=threading.Event)
@@ -49,7 +50,7 @@ class Job:
 
     def event(self) -> Dict[str, Any]:
         event: Dict[str, Any] = {"status": self.status, "percent": round(self.percent, 1), "message": self.message}
-        for key in ("title", "filename", "error"):
+        for key in ("title", "filename", "channel", "error"):
             if getattr(self, key):
                 event[key] = getattr(self, key)
         return event
@@ -157,6 +158,7 @@ def _run(
         with _slots:
             if not job.cancelled:
                 job.path, job.title, job.filename = result["path"], result["title"], result["filename"]
+                job.channel = result.get("channel")
                 job.percent, job.message = 100.0, f"Concluído: {job.title}"
                 job.status = "completed"
     except Exception as exc:

@@ -475,8 +475,12 @@ class VideoDownloader:
         if not path or not os.path.isfile(path):
             raise RuntimeError("Arquivo final não encontrado após o download.")
 
-        return {
+        result = {
             "path": path,
             "title": info.get("title") or "Vídeo",
             "filename": os.path.basename(path),
         }
+        channel = info.get("channel") or info.get("uploader")
+        if isinstance(channel, str) and channel.strip():
+            result["channel"] = channel.strip()  # {canal} no template de nome da extensão
+        return result

@@ -30,7 +30,9 @@ const all = (node: FakeElement): FakeElement[] =>
 const text = (node: FakeElement): string =>
   node.children.map((c) => (c instanceof FakeElement ? text(c) : c)).join('') + node.textContent;
 const elements: Record<string, FakeElement> = {};
+const html = { dataset: {} as Record<string, string> };
 vi.stubGlobal('document', {
+  documentElement: html,
   getElementById: (id: string) => (elements[id] ??= new FakeElement()),
   createElement: (tag: string) => new FakeElement(tag),
 });
@@ -46,7 +48,7 @@ const entries: HistoryEntry[] = [
   { id: 'b', title: 'Podcast', url: 'javascript:alert(1)', host: 'podcast.fm', thumbnail: 'http://inseguro/t.jpg', quality: 'audio', completedAt: Date.now() },
 ];
 let store: Record<string, unknown> = {};
-let onChanged: (changes: Record<string, unknown>) => void;
+const changeListeners: ((changes: Record<string, unknown>) => void)[] = [];
 const sendMessage = vi.fn();
 const show = vi.fn();
 const create = vi.fn();
@@ -58,9 +60,10 @@ vi.stubGlobal('chrome', {
       get: async (keys: string[]) => structuredClone(Object.fromEntries(keys.filter((k) => k in store).map((k) => [k, store[k]]))),
       set: async (items: Record<string, unknown>) => {
         Object.assign(store, structuredClone(items));
-        onChanged(Object.fromEntries(Object.keys(items).map((k) => [k, {}]))); // como o chrome.storage real
+        const changes = Object.fromEntries(Object.keys(items).map((k) => [k, {}])); // como o chrome.storage real
+        changeListeners.forEach((fn) => fn(changes));
       },
-      onChanged: { addListener: (fn: typeof onChanged) => (onChanged = fn) },
+      onChanged: { addListener: (fn: (typeof changeListeners)[number]) => changeListeners.push(fn) },
     },
   },
   runtime: { sendMessage },
@@ -88,7 +91,7 @@ it('desativado e vazio: explica o opt-in e oferece ativar ali mesmo', async () =
 
 it('lista com miniatura https, domínio, qualidade e só as ações que valem', async () => {
   store.history = entries;
-  onChanged({ history: {} }); // download concluiu com a página aberta
+  changeListeners.forEach((fn) => fn({ history: {} })); // download concluiu com a página aberta
   await vi.waitFor(() => expect(items()).toHaveLength(2));
   const [aula, podcast] = items();
   expect(text(aula)).toContain('Aula de Cálculo');

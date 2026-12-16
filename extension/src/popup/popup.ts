@@ -1,6 +1,7 @@
 import { getCookiesNetscape } from '../cookies';
-import { $, el } from '../dom';
+import { $, el, initAppearance } from '../dom';
 import { loadHistory, updateHistoryPrefs } from '../history';
+import { audioOnlyFor, matchSiteRule, normalizeDomain, sanitizeSubfolder } from '../naming';
 import { getJobs, getMedia, sameMedia } from '../sniffer';
 import { formatTime, parseTime, validateRange } from '../time';
 import { hostname, isInstagramUrl, isValidUrl, isYoutubeUrl, parseLangs } from '../validators';
@@ -8,6 +9,7 @@ import {
   DEFAULT_BACKEND_URL,
   PRESETS,
   TERMINAL,
+  YOUTUBE_THROTTLE,
   getBackendUrl,
   type BgMessage,
   type HistoryDays,
@@ -16,10 +18,10 @@ import {
   type ProbeFormat,
   type ProbeResult,
   type Quality,
+  type SiteRule,
   type StartMessage,
 } from '../types';
 
-const YOUTUBE_THROTTLE = 2_000_000; // bytes/s
 const EXT_TAG: Record<string, string> = { m3u8: 'HLS', mpd: 'DASH', spalla: 'Spalla', m4a: 'Áudio', mpeg: 'Áudio' };
 const mb = (bytes: number) => `${(bytes / 1048576).toFixed(1)} MB`;
 const tabUrl = (tab?: chrome.tabs.Tab) => (tab?.url && isValidUrl(tab.url) ? tab.url : ''); // chrome://, about: etc. ficam de fora
@@ -66,10 +68,18 @@ const oldBackend = $('old-backend');
 const prefHistory = $<HTMLInputElement>('pref-history');
 const prefHistoryDays = $<HTMLSelectElement>('pref-history-days');
 const dockToggle = $<HTMLButtonElement>('dock-toggle');
+const prefSubfolder = $<HTMLInputElement>('pref-subfolder');
+const ruleList = $('rule-list');
+const ruleDomain = $<HTMLInputElement>('rule-domain');
+const ruleSubfolder = $<HTMLInputElement>('rule-subfolder');
+const ruleTemplate = $<HTMLInputElement>('rule-template');
+const ruleAudio = $<HTMLInputElement>('rule-audio');
+const appearance = [[$<HTMLSelectElement>('pref-theme'), 'theme'], [$<HTMLSelectElement>('pref-font'), 'fontSize'], [$<HTMLSelectElement>('pref-size'), 'popupSize']] as const;
 
 // Mesmo bundle no popup e na barra lateral (side_panel abre popup.html?dock=sidebar)
 const isSidebar = new URLSearchParams(location.search).get('dock') === 'sidebar';
 document.body.dataset.dock = isSidebar ? 'sidebar' : 'popup';
+initAppearance();
 
 let tabId: number | undefined;
 let windowId: number | undefined;
@@ -82,6 +92,9 @@ let streamDrm = false; // stream .m3u8/.mpd escolhido no sniffer tem DRM
 let jobDrm = false; // download terminou recusado por DRM
 let savedQuality: Quality = 'best'; // qualidade padrão salva (só presets, nunca format_id)
 let audioOnlySites: string[] = [];
+let siteRules: SiteRule[] = [];
+// Renomear aberto num card: sobrevive ao redesenho dos cards (o sniffer atualiza a lista enquanto o vídeo toca)
+let renaming: { url: string; value: string } | undefined;
 let manualTouched = false; // usuário abriu/fechou "Colar link manualmente": não mexer mais sozinho
 let openMenu: HTMLDetailsElement | undefined; // só um menu ⋯ aberto por vez
 let renderSeq = 0; // getMedia é assíncrono: só o renderMedia mais recente mexe na tela
@@ -195,6 +208,7 @@ async function renderMedia(): Promise<void> {
       details: [['Tipo', m.ext.toUpperCase()], ['Tamanho', m.size ? mb(m.size) : '—'], ...Object.entries(m.headers), ['URL', m.url]],
     });
   }
+  const typing = document.activeElement?.closest('.rename') != null;
   mediaList.replaceChildren(
     ...choices.map((choice) => {
       const input = el('input', { type: 'radio', name: 'media', checked: sameMedia(choice.url, urlInput.value.trim()) });
@@ -238,9 +252,37 @@ async function renderMedia(): Promise<void> {
         });
         return btn;
       };
+      // Renomear: campo no próprio card, pré-preenchido com o título; a extensão real vem do backend
+      const isRenaming = !!renaming && sameMedia(renaming.url, choice.url);
+      const nameInput = el('input', { type: 'text', value: isRenaming ? renaming!.value : choice.title, ariaLabel: `Nome do arquivo: ${choice.title}` });
+      const rename = el('div', { className: 'rename', hidden: !isRenaming });
+      const closeRename = () => ((renaming = undefined), (rename.hidden = true));
+      const submitRename = () => {
+        choose();
+        startDownload(undefined, nameInput.value);
+        closeRename();
+      };
+      nameInput.addEventListener('input', () => (renaming = { url: choice.url, value: nameInput.value }));
+      nameInput.addEventListener('keydown', (e) => {
+        if (e.key !== 'Enter' && e.key !== 'Escape') return;
+        e.preventDefault(); // Esc fecha só o campo, não o popup
+        if (e.key === 'Enter') submitRename();
+        else closeRename();
+      });
+      const renameDownload = el('button', { type: 'button', className: 'chip main', textContent: 'Baixar', ariaLabel: `Baixar com o novo nome: ${choice.title}` });
+      const renameClose = el('button', { type: 'button', className: 'icon-btn', textContent: '✕', ariaLabel: 'Cancelar renomear' });
+      renameDownload.addEventListener('click', submitRename);
+      renameClose.addEventListener('click', closeRename);
+      rename.append(nameInput, renameDownload, renameClose);
       menu.append(
         el('summary', { ariaLabel: `Mais ações: ${choice.title}`, title: 'Mais ações', textContent: '⋯' }),
         el('div', { className: 'menu' },
+          action('Renomear', () => {
+            renaming = { url: choice.url, value: nameInput.value };
+            rename.hidden = false;
+            nameInput.focus();
+            nameInput.select();
+          }),
           action('Só áudio (MP3)', () => (choose(), startDownload('audio'))),
           action('Recortar trecho', () => (choose(), openClip())),
           action('Copiar URL', (btn) => void copyUrl(choice.url, btn)),
@@ -250,9 +292,12 @@ async function renderMedia(): Promise<void> {
       return el('div', { className: 'card' },
         el('label', { className: 'card-main', title: choice.url }, input, ...thumbs, info),
         el('div', { className: 'card-actions' }, action('Baixar', () => (choose(), startDownload()), 'chip main'), menu),
+        rename,
       );
     }),
   );
+  // O redesenho trocou o campo em que o usuário digitava por um novo: o foco volta para ele
+  if (typing) mediaList.querySelector<HTMLInputElement>('.rename:not([hidden]) input')?.focus();
   showDrm();
   const analyzing = probe === undefined || (!!manualUrl && manualProbe === undefined);
   redetect.hidden = analyzing || choices.length > 0;
@@ -439,7 +484,7 @@ async function init(): Promise<void> {
 
   const prefs = await chrome.storage.local.get([
     'quality', 'useCookies', 'container', 'audioLangs', 'preferOriginalAudio', 'subtitles', 'subtitleLangs',
-    'throttleYoutube', 'audioOnlySites', 'maxParallel',
+    'throttleYoutube', 'audioOnlySites', 'maxParallel', 'defaultSubfolder', 'siteRules', ...appearance.map(([, key]) => key),
   ]);
   const { historyEnabled, historyDays } = await loadHistory();
   prefHistory.checked = historyEnabled;
@@ -454,6 +499,10 @@ async function init(): Promise<void> {
   prefSubtitleLangs.value = ((prefs.subtitleLangs as string[] | undefined) ?? []).join(', ');
   prefThrottle.checked = !!prefs.throttleYoutube;
   audioOnlySites = (prefs.audioOnlySites as string[] | undefined) ?? [];
+  siteRules = (prefs.siteRules as SiteRule[] | undefined) ?? [];
+  renderRules();
+  prefSubfolder.value = (prefs.defaultSubfolder as string | undefined) ?? '';
+  for (const [select, key] of appearance) if (prefs[key]) select.value = prefs[key] as string;
   prefParallel.value = String(prefs.maxParallel ?? 2);
 
   renderJobs(await getJobs());
@@ -472,9 +521,7 @@ function loadTab(tab?: chrome.tabs.Tab): void {
   selectedDirectMedia = streamDrm = false;
   if (manualUrl) clearManual();
   audioOnlyRow.hidden = !pageUrl;
-  audioOnlySite.checked = !!pageUrl && audioOnlySites.includes(hostname(pageUrl));
-  quality.value = audioOnlySite.checked ? 'audio' : savedQuality;
-  renderFlags();
+  syncAudioOnly();
   updatePlatform();
   if (pageUrl) void runProbe();
   else {
@@ -602,12 +649,76 @@ quality.addEventListener('change', () => {
   void chrome.storage.local.set({ quality: quality.value });
 });
 
+/** "Só áudio neste site" da aba (lista antiga ou regra por site) no checkbox e no seletor de qualidade. */
+function syncAudioOnly(): void {
+  audioOnlySite.checked = !!pageUrl && audioOnlyFor(hostname(pageUrl), audioOnlySites, siteRules);
+  quality.value = audioOnlySite.checked ? 'audio' : savedQuality;
+  renderFlags();
+}
+
 audioOnlySite.addEventListener('change', () => {
   const host = hostname(pageUrl);
   audioOnlySites = audioOnlySites.filter((site) => site !== host).concat(audioOnlySite.checked ? [host] : []);
+  // Desmarcar também desliga o "Só áudio" da regra por site que valia aqui (senão o checkbox não desmarcaria)
+  const rule = matchSiteRule(siteRules, host);
+  if (!audioOnlySite.checked && rule?.audioOnly) saveRules(siteRules.map((r) => (r === rule ? { ...r, audioOnly: undefined } : r)));
   quality.value = audioOnlySite.checked ? 'audio' : savedQuality;
   void chrome.storage.local.set({ audioOnlySites });
 });
+
+/** Lista de regras no ⚙: domínio → subpasta · template, tag Só áudio e ✕. */
+function renderRules(): void {
+  ruleList.replaceChildren(...siteRules.map((rule) => {
+    const remove = el('button', { type: 'button', className: 'icon-btn', textContent: '✕', ariaLabel: `Remover regra: ${rule.domain}` });
+    remove.addEventListener('click', () => saveRules(siteRules.filter((r) => r !== rule)));
+    const summary = [rule.subfolder && `📁 ${rule.subfolder}`, rule.template].filter(Boolean).join(' · ');
+    return el('li', {},
+      el('span', { className: 'rule-text', textContent: `${rule.domain}${summary ? ` → ${summary}` : ''}` }),
+      ...(rule.audioOnly ? [el('span', { className: 'tag', textContent: 'Só áudio' })] : []),
+      remove);
+  }));
+}
+
+function saveRules(rules: SiteRule[]): void {
+  siteRules = rules.filter((r) => r.subfolder || r.template || r.audioOnly); // regra sem efeito não fica na lista
+  renderRules();
+  syncAudioOnly();
+  void chrome.storage.local.set({ siteRules });
+}
+
+function addRule(): void {
+  const domain = normalizeDomain(ruleDomain.value);
+  const rule: SiteRule = {
+    domain,
+    subfolder: sanitizeSubfolder(ruleSubfolder.value) || undefined,
+    template: ruleTemplate.value.trim() || undefined,
+    audioOnly: ruleAudio.checked || undefined,
+  };
+  const error = !domain ? 'Informe um domínio, ex.: youtube.com.'
+    : !rule.subfolder && !rule.template && !rule.audioOnly ? 'Defina subpasta, template ou Só áudio.' : '';
+  ruleDomain.setCustomValidity(error);
+  if (error) return void ruleDomain.reportValidity();
+  // Mesmo domínio: atualiza a regra existente
+  saveRules([...siteRules.filter((r) => r.domain !== domain), rule]);
+  for (const input of [ruleDomain, ruleSubfolder, ruleTemplate]) input.value = '';
+  ruleAudio.checked = false;
+}
+
+$('rule-add').addEventListener('click', addRule);
+// Enter num campo da regra adiciona a regra em vez de enviar o formulário do ⚙ (URL do backend); botões seguem normais
+$('rules').addEventListener('keydown', (e) => {
+  if ((e as KeyboardEvent).key !== 'Enter' || (e.target as HTMLElement).tagName !== 'INPUT') return;
+  e.preventDefault();
+  addRule();
+});
+ruleDomain.addEventListener('input', () => ruleDomain.setCustomValidity(''));
+
+prefSubfolder.addEventListener('change', () => {
+  prefSubfolder.value = sanitizeSubfolder(prefSubfolder.value); // mostra o caminho que vai valer (sem .., drive nem barra invertida)
+  void chrome.storage.local.set({ defaultSubfolder: prefSubfolder.value });
+});
+// initAppearance aplica a mudança (storage.onChanged), aqui e numa página de Histórico aberta
+for (const [select, key] of appearance) select.addEventListener('change', () => void chrome.storage.local.set({ [key]: select.value }));
 
 prefContainer.addEventListener('change', () => void chrome.storage.local.set({ container: prefContainer.value }));
 prefHistory.addEventListener('change', () => void updateHistoryPrefs({ historyEnabled: prefHistory.checked }));
@@ -645,7 +756,7 @@ useCookies.addEventListener('change', async () => {
 
 /** Baixa a URL do campo com a qualidade escolhida (ou `override`) e as preferências salvas. */
 /** Vários downloads podem rodar juntos: o service worker enfileira e o backend respeita o limite de simultâneos. */
-function startDownload(override?: Quality): void {
+function startDownload(override?: Quality, customName?: string): void {
   const url = urlInput.value.trim();
   if (!isValidUrl(url)) {
     status.textContent = 'URL inválida! Insira um link http(s) de um site público.';
@@ -687,6 +798,7 @@ function startDownload(override?: Quality): void {
     subtitles: prefSubtitles.checked,
     subtitleLangs: parseLangs(prefSubtitleLangs.value),
     throttleRate: prefThrottle.checked && isYoutubeUrl(url) ? YOUTUBE_THROTTLE : undefined,
+    customName: customName?.trim() || undefined,
   };
   void chrome.runtime.sendMessage(msg);
 }

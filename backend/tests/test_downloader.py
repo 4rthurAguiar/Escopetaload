@@ -551,6 +551,17 @@ class TestVideoDownloader(unittest.TestCase):
         self.assertNotEqual(os.path.dirname(seen["opts"]["cookiefile"]), out)
 
     @patch("yt_dlp.YoutubeDL")
+    def test_download_returns_channel_or_uploader(self, mock_ydl_class):
+        import tempfile
+        out = tempfile.mkdtemp()
+        final = os.path.join(out, "x [abc].mp4")
+        open(final, "wb").close()
+        for extra, expected in [({"channel": "Canal"}, "Canal"), ({"uploader": " Autor "}, "Autor"), ({"channel": "  "}, None), ({}, None)]:
+            fake_ydl(mock_ydl_class, info={"title": "x", "requested_downloads": [{"filepath": final}], **extra})
+            result = VideoDownloader(out).download("https://youtu.be/dQw4w9WgXcQ", "best")
+            self.assertEqual(result.get("channel"), expected, extra)
+
+    @patch("yt_dlp.YoutubeDL")
     def test_cookiefile_deleted_when_download_fails(self, mock_ydl_class):
         seen = {}
         fake_ydl(mock_ydl_class, error=Exception("Video unavailable"), seen=seen)

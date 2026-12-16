@@ -14,6 +14,8 @@ export interface JobEvent {
   message: string;
   title?: string;
   filename?: string;
+  /** Canal/autor do vídeo (yt-dlp): {canal} no template de nome. */
+  channel?: string;
   error?: string;
 }
 
@@ -56,6 +58,18 @@ export interface StartMessage {
   thumbnail?: string;
   /** Página da aba de origem (a aula, não o .m3u8 do CDN): "Abrir guia de origem" no histórico; não vai ao backend. */
   sourceUrl?: string;
+  /** Nome digitado em Renomear (sem extensão: a real vem do backend); não vai ao backend. */
+  customName?: string;
+}
+
+/** Regra por site (chrome.storage.local, chave "siteRules"): vale para o domínio e seus subdomínios. */
+export interface SiteRule {
+  domain: string;
+  /** Pasta dentro de Downloads/ (no lugar da subpasta padrão). */
+  subfolder?: string;
+  /** Ex.: "{canal} - {titulo}" ou "{site}/{titulo}". */
+  template?: string;
+  audioOnly?: boolean;
 }
 
 /** Retenção do histórico em dias; 0 = nunca expira. */
@@ -115,6 +129,8 @@ export interface ProbeResult {
   audio_langs?: string[];
   subtitles?: string[];
 }
+
+export const YOUTUBE_THROTTLE = 2_000_000; // bytes/s do "Limitar velocidade no YouTube"
 
 export const TERMINAL: JobStatus[] = ['completed', 'error', 'cancelled'];
 

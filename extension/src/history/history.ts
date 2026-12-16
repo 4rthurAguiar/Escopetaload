@@ -1,4 +1,4 @@
-import { $, el } from '../dom';
+import { $, el, initAppearance } from '../dom';
 import { clearHistory, filterHistory, loadHistory, removeHistoryItem, updateHistoryPrefs } from '../history';
 import { PRESETS, type HistoryDays, type HistoryEntry } from '../types';
 
@@ -67,7 +67,9 @@ async function refresh(): Promise<void> {
 
 // Também pega downloads que terminam com a página aberta e mudanças feitas no popup
 chrome.storage.local.onChanged.addListener((changes) => {
-  if (changes.history || changes.historyEnabled || changes.historyDays) void refresh();
+  if (changes.history || changes.historyEnabled || changes.historyDays) initAppearance();
+initAppearance();
+void refresh();
 });
 
 enabled.addEventListener('change', () => void updateHistoryPrefs({ historyEnabled: enabled.checked }));
@@ -78,4 +80,5 @@ clear.addEventListener('click', () => {
 });
 search.addEventListener('input', render);
 
+initAppearance();
 void refresh();

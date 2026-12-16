@@ -1,5 +1,5 @@
 import { beforeAll, describe, expect, it, vi } from 'vitest';
-import type { JobState, MediaItem, ProbeResult, StartMessage } from '../types';
+import type { JobState, MediaItem, ProbeResult, SiteRule, StartMessage } from '../types';
 
 // DOM mínimo (sem jsdom): só o que popup.ts usa
 class FakeElement {
@@ -44,6 +44,7 @@ class FakeElement {
   focus() {
     focused = this;
   }
+  select() {}
   showModal() {
     this.open = true;
   }
@@ -78,8 +79,10 @@ function resetDom() {
 }
 resetDom();
 const body = new FakeElement('body');
+const html = new FakeElement('html');
 vi.stubGlobal('document', {
   body,
+  documentElement: html,
   getElementById: (id: string) => (elements[id] ??= new FakeElement()),
   querySelector: () => null,
   querySelectorAll: () => [],
@@ -101,6 +104,7 @@ const downloadsShow = vi.fn();
 const lastMessage = () => sendMessage.mock.lastCall![0] as StartMessage;
 let onSessionChanged: (changes: Record<string, { newValue?: unknown }>) => void;
 let store: Record<string, unknown> = {}; // chrome.storage.local
+let onLocalChanged: ((changes: Record<string, unknown>) => void) | undefined; // do popup importado por último
 let tab: { id: number; url: string; windowId?: number } = { id: 7, url: tabUrl, windowId: 3 };
 const tabsById: Record<number, typeof tab> = {};
 let onActivated: (info: { tabId: number; windowId: number }) => void;
@@ -118,7 +122,11 @@ vi.stubGlobal('chrome', {
   storage: {
     local: {
       get: async (keys: string | string[]) => Object.fromEntries([keys].flat().filter((k) => k in store).map((k) => [k, store[k]])),
-      set: async (items: Record<string, unknown>) => void Object.assign(store, items),
+      set: async (items: Record<string, unknown>) => {
+        Object.assign(store, items);
+        onLocalChanged?.(Object.fromEntries(Object.keys(items).map((k) => [k, {}])));
+      },
+      onChanged: { addListener: (fn: typeof onLocalChanged) => (onLocalChanged = fn) },
     },
     session: {
       get: async (key: string) => (key.startsWith('media_') ? { [key]: tabMedia } : {}),
@@ -187,7 +195,7 @@ it('download recusado por DRM mostra o aviso, e some no próximo download', () =
   expect(elements.jobs.hidden).toBe(true);
 });
 
-it('card do stream: só Baixar + menu ⋯ com Copiar URL, Detalhes, Só áudio e Recortar trecho', async () => {
+it('card do stream: só Baixar + menu ⋯ com Renomear, Copiar URL, Detalhes, Só áudio e Recortar trecho', async () => {
   const [card] = cards();
   expect(text(card)).toContain('HLS');
   expect(text(card)).toContain('cdn.site.com');
@@ -198,7 +206,7 @@ it('card do stream: só Baixar + menu ⋯ com Copiar URL, Detalhes, Só áudio e
   const menu = actions.children[1] as FakeElement;
   expect(menu.children[0]).toMatchObject({ tagName: 'summary', textContent: '⋯' });
   expect(all(menu).filter((e) => e.tagName === 'button').map((b) => b.textContent))
-    .toEqual(['Só áudio (MP3)', 'Recortar trecho', 'Copiar URL', 'Detalhes']);
+    .toEqual(['Renomear', 'Só áudio (MP3)', 'Recortar trecho', 'Copiar URL', 'Detalhes']);
 
   menu.open = true;
   button(card, 'Copiar URL').dispatch('click');
@@ -441,6 +449,98 @@ describe('backend online, página do YouTube', () => {
     elements.url.dispatch('input');
     clickDownload();
     expect(lastMessage().quality).toBe('720p');
+  });
+
+  it('Renomear (menu ⋯): campo no card com o título, sobrevive ao redesenho; Enter/Baixar mandam customName, Esc fecha', async () => {
+    const rename = () => all(cards()[0]).find((e) => e.className === 'rename')!;
+    const input = () => all(rename()).find((e) => e.tagName === 'input')!;
+    const key = (k: string) => {
+      const preventDefault = vi.fn();
+      input().listeners.keydown.forEach((fn) => fn({ key: k, preventDefault }));
+      return preventDefault;
+    };
+    expect(rename().hidden).toBe(true);
+    button(cards()[0], 'Renomear').dispatch('click');
+    expect([rename().hidden, input().value, focused]).toEqual([false, 'Vídeo de teste', input()]);
+    input().value = 'Meu nome';
+    input().dispatch('input');
+    const before = rename();
+    onSessionChanged({ media_8: { newValue: [sniffed] } }); // o sniffer redesenha os cards
+    await vi.waitFor(() => expect(rename()).not.toBe(before));
+    expect([rename().hidden, input().value]).toEqual([false, 'Meu nome']);
+
+    sendMessage.mockClear();
+    expect(key('Enter')).toHaveBeenCalled();
+    expect(lastMessage()).toMatchObject({ url: pageUrl, customName: 'Meu nome' });
+    expect(rename().hidden).toBe(true);
+
+    button(cards()[0], 'Renomear').dispatch('click');
+    sendMessage.mockClear();
+    expect(key('Escape')).toHaveBeenCalled(); // não fecha o popup
+    expect([rename().hidden, sendMessage.mock.calls.length]).toEqual([true, 0]);
+
+    button(cards()[0], 'Renomear').dispatch('click');
+    input().value = '  ';
+    button(rename(), 'Baixar').dispatch('click');
+    expect(lastMessage().customName).toBeUndefined(); // vazio = nome normal
+    clickDownload(button(cards()[0], 'Baixar'));
+    expect(lastMessage().customName).toBeUndefined();
+  });
+
+  it('⚙: subpasta padrão sanitizada; regras por site listadas, removíveis e em sincronia com "só áudio neste site"', () => {
+    elements['pref-subfolder'].value = '..\\Vídeos/../Aulas:';
+    elements['pref-subfolder'].dispatch('change');
+    expect([elements['pref-subfolder'].value, store.defaultSubfolder]).toEqual(['Vídeos/Aulas', 'Vídeos/Aulas']);
+
+    const fill = (domain: string, subfolder = '', template = '', audio = false) => {
+      Object.assign(elements['rule-domain'], { value: domain });
+      Object.assign(elements['rule-subfolder'], { value: subfolder });
+      Object.assign(elements['rule-template'], { value: template });
+      elements['rule-audio'].checked = audio;
+    };
+    const rules = () => store.siteRules as SiteRule[];
+    fill('x');
+    elements['rule-add'].dispatch('click');
+    fill('site.com'); // sem subpasta, template nem só áudio: regra sem efeito
+    elements['rule-add'].dispatch('click');
+    expect(store.siteRules).toBeUndefined();
+
+    fill('https://www.YouTube.com/watch', '../YT', '{canal} - {titulo}', true);
+    elements['rule-add'].dispatch('click');
+    expect(rules()).toEqual([{ domain: 'youtube.com', subfolder: 'YT', template: '{canal} - {titulo}', audioOnly: true }]);
+    expect(elements['rule-domain'].value).toBe(''); // formulário limpo
+    expect(text(elements['rule-list'])).toContain('youtube.com → 📁 YT · {canal} - {titulo}Só áudio');
+    // A regra liga o "só áudio" desta aba (www.youtube.com)
+    expect([elements['audio-only-site'].checked, elements.quality.value]).toEqual([true, 'audio']);
+
+    // Desmarcar desliga o "Só áudio" da regra, que continua com subpasta/template
+    elements['audio-only-site'].checked = false;
+    elements['audio-only-site'].dispatch('change');
+    expect([rules()[0].audioOnly, rules()[0].subfolder, elements.quality.value]).toEqual([undefined, 'YT', '720p']);
+
+    // Enter no formulário de regras adiciona (e substitui a do mesmo domínio) sem enviar o ⚙
+    fill('youtube.com', 'Música');
+    const preventDefault = vi.fn();
+    elements.rules.listeners.keydown.forEach((fn) => fn({ key: 'Enter', target: { tagName: 'BUTTON' }, preventDefault }));
+    expect(preventDefault).not.toHaveBeenCalled(); // Enter no ✕ de uma regra continua clicando nele
+    elements.rules.listeners.keydown.forEach((fn) => fn({ key: 'Enter', target: { tagName: 'INPUT' }, preventDefault }));
+    expect(preventDefault).toHaveBeenCalled();
+    expect(rules()).toEqual([{ domain: 'youtube.com', subfolder: 'Música' }]);
+
+    button(elements['rule-list'], '✕').dispatch('click');
+    expect([rules(), elements['rule-list'].children.length]).toEqual([[], 0]);
+  });
+
+  it('aparência: padrão escuro/normal/médio; tema, fonte e tamanho do ⚙ viram data-* no <html>', async () => {
+    expect(html.dataset).toMatchObject({ theme: 'dark', font: 'normal', size: 'medium' });
+    for (const [id, key, value, attr] of [
+      ['pref-theme', 'theme', 'light', 'theme'], ['pref-font', 'fontSize', 'xlarge', 'font'], ['pref-size', 'popupSize', 'large', 'size'],
+    ]) {
+      elements[id].value = value;
+      elements[id].dispatch('change');
+      expect(store[key]).toBe(value);
+      await vi.waitFor(() => expect(html.dataset[attr]).toBe(value));
+    }
   });
 });
 

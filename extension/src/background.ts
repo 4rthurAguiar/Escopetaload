@@ -5,10 +5,14 @@
 
 import { getCookiesNetscape } from './cookies';
 import { recordHistory } from './history';
-import { getJobs, registerSniffer, serial, updateBadge } from './sniffer';
+import { audioOnlyFor, matchSiteRule, resolveDownloadFilename } from './naming';
+import { getJobs, getMedia, registerSniffer, sameMedia, serial, updateBadge } from './sniffer';
 import { readSse } from './sse';
-import { TERMINAL, getBackendUrl, type BgMessage, type JobEvent, type JobState, type StartMessage } from './types';
-import { hostname } from './validators';
+import {
+  PRESETS, TERMINAL, YOUTUBE_THROTTLE, getBackendUrl,
+  type BgMessage, type JobEvent, type JobState, type MediaItem, type Quality, type SiteRule, type StartMessage,
+} from './types';
+import { hostname, isInstagramUrl, isValidUrl, isYoutubeUrl } from './validators';
 
 registerSniffer();
 
@@ -16,6 +20,20 @@ registerSniffer();
 void chrome.storage.local.get('dockMode')
   .then(({ dockMode }) => chrome.sidePanel?.setPanelBehavior({ openPanelOnActionClick: dockMode === 'sidebar' }))
   .catch(() => {}); // navegador sem sidePanel completo: segue só com o popup
+
+// Clique direito num vídeo, áudio, link ou na página. Criados na instalação/atualização: o Chrome os guarda
+if (chrome.contextMenus) {
+  chrome.runtime.onInstalled.addListener(() => {
+    chrome.contextMenus.removeAll(() => {
+      chrome.contextMenus.create({ id: 'escopeta-download', title: 'Baixar com EscopetaLoad', contexts: ['video', 'audio', 'link', 'page'] });
+      chrome.contextMenus.create({ id: 'escopeta-audio', title: 'Baixar áudio (MP3) com EscopetaLoad', contexts: ['video', 'audio', 'link', 'page'] });
+    });
+  });
+  chrome.contextMenus.onClicked.addListener((info, tab) => void fromContextMenu(info, tab));
+}
+chrome.commands?.onCommand.addListener((command) => {
+  if (command === 'download-main') void downloadMain();
+});
 
 // Um por download em andamento: Cancelar interrompe o fetch do SSE daquele job e de nenhum outro
 const controllers = new Map<string, AbortController>();
@@ -239,13 +257,24 @@ async function run(id: string, request: StartMessage): Promise<void> {
     const last = await follow(base, jobId, signal, setState);
 
     if (last?.status === 'completed') {
-      const downloadId = await chrome.downloads.download({ url: `${base}/api/downloads/${jobId}/file` });
+      const sourceUrl = request.sourceUrl ?? headers?.Referer;
+      const host = hostname(sourceUrl ?? url);
+      const { defaultSubfolder, siteRules } = (await chrome.storage.local.get(['defaultSubfolder', 'siteRules'])) as {
+        defaultSubfolder?: string; siteRules?: SiteRule[];
+      };
+      const filename = resolveDownloadFilename({
+        backendFilename: last.filename, title: last.title ?? title, channel: last.channel, host, quality,
+        customName: request.customName, rule: matchSiteRule(siteRules ?? [], host), defaultSubfolder,
+      });
+      const file = { url: `${base}/api/downloads/${jobId}/file` };
+      // Nome recusado pelo Chrome (caractere ou caminho inválido): baixa com o nome do backend, nunca perde o arquivo
+      const downloadId = await chrome.downloads.download(filename ? { ...file, filename } : file)
+        .catch((err) => (filename ? chrome.downloads.download(file) : Promise.reject(err)));
       await setState({ downloadId });
       notify('Download concluído', last.title ?? last.filename ?? '');
-      const sourceUrl = request.sourceUrl ?? headers?.Referer;
       // Falha do histórico (ex.: storage cheio) não pode virar erro de um download que já terminou
       await recordHistory({
-        id, url, sourceUrl, host: hostname(sourceUrl ?? url), thumbnail, filename: last.filename, quality, downloadId,
+        id, url, sourceUrl, host, thumbnail, filename: last.filename, quality, downloadId,
         title: last.title ?? title ?? last.filename ?? url, completedAt: Date.now(), request,
       }).catch(() => {});
     } else if (last?.status === 'error') {
@@ -262,4 +291,59 @@ async function run(id: string, request: StartMessage): Promise<void> {
   } finally {
     if (controllers.get(id) === controller) controllers.delete(id); // Repetir pode já ter posto outro
   }
+}
+
+/**
+ * Pedido de download montado com as preferências salvas no popup (menu de contexto e atalho não abrem o popup).
+ * `page` é a aba de origem da mídia; `media`, a captura do sniffer com os headers do site.
+ */
+async function startMessageFromPrefs(url: string, page?: string, media?: MediaItem, override?: Quality): Promise<StartMessage> {
+  const p = (await chrome.storage.local.get([
+    'quality', 'useCookies', 'container', 'audioLangs', 'preferOriginalAudio', 'subtitles', 'subtitleLangs',
+    'throttleYoutube', 'audioOnlySites', 'siteRules',
+  ])) as {
+    quality?: string; useCookies?: boolean; container?: string; audioLangs?: string[]; preferOriginalAudio?: boolean;
+    subtitles?: boolean; subtitleLangs?: string[]; throttleYoutube?: boolean; audioOnlySites?: string[]; siteRules?: SiteRule[];
+  };
+  const sourceUrl = page && isValidUrl(page) ? page : undefined;
+  const audioOnly = [url, sourceUrl].some((u) => u && audioOnlyFor(hostname(u), p.audioOnlySites ?? [], p.siteRules ?? []));
+  return {
+    type: 'start',
+    url,
+    title: hostname(url),
+    sourceUrl,
+    quality: override ?? (audioOnly ? 'audio' : PRESETS.includes(p.quality ?? '') ? p.quality! : 'best'),
+    useCookies: !!p.useCookies, // sem a permissão opcional getCookiesNetscape não lê nada
+    headers: media?.headers,
+    directMedia: !!media && media.ext !== 'spalla',
+    container: p.container === 'mkv' ? 'mkv' : 'mp4',
+    audioLangs: p.audioLangs,
+    preferOriginalAudio: p.preferOriginalAudio,
+    subtitles: p.subtitles,
+    subtitleLangs: p.subtitleLangs,
+    throttleRate: p.throttleYoutube && isYoutubeUrl(url) ? YOUTUBE_THROTTLE : undefined,
+  };
+}
+
+async function fromContextMenu(info: chrome.contextMenus.OnClickData, tab?: chrome.tabs.Tab): Promise<void> {
+  // Primeira URL válida: <video src="blob:..."> (players MSE) cai para a página, que o yt-dlp resolve
+  const url = [info.srcUrl, info.linkUrl, tab?.url].find((u) => isValidUrl(u));
+  if (!url) return notify('Nada para baixar', 'Este item não tem uma URL http(s) pública.');
+  const media = tab?.id === undefined ? undefined : (await getMedia(tab.id)).find((m) => sameMedia(m.url, url));
+  // Link aponta para outra página: a aba atual não é a origem dele
+  const page = url === info.linkUrl && url !== info.srcUrl ? undefined : tab?.url;
+  const override = info.menuItemId === 'escopeta-audio' ? 'audio' : undefined;
+  await run(crypto.randomUUID(), await startMessageFromPrefs(url, page, media, override));
+}
+
+/** Alt+Down: YouTube/Instagram pela página; senão a mídia principal do sniffer (Spalla, HLS/DASH ou a mais recente). */
+async function downloadMain(): Promise<void> {
+  const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+  const page = tab?.url && isValidUrl(tab.url) ? tab.url : undefined;
+  const site = !!page && (isYoutubeUrl(page) || isInstagramUrl(page)); // a página dá formatos melhores que o sniffer
+  const media = site || tab?.id === undefined ? [] : (await getMedia(tab.id)).reverse(); // mais recente primeiro
+  const main = media.find((m) => m.ext === 'spalla') ?? media.find((m) => m.ext === 'm3u8' || m.ext === 'mpd') ?? media[0];
+  const url = main?.url ?? page;
+  if (!url) return notify('Nada para baixar', 'Nenhuma mídia detectada nesta aba.');
+  await run(crypto.randomUUID(), await startMessageFromPrefs(url, page, main));
 }
